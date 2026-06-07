@@ -1,0 +1,115 @@
+# 触发：master/main 推送做构建验证；v* tag 推送出 Release
+name: release
+
+on:
+  push:
+    branches: [master, main]
+    tags: ['v*']
+  workflow_dispatch:  # 手动触发也支持
+
+# 防止多个 tag 一起推时 race condition
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-13 = M1, jpackage 默认出 arm64 dmg；要 universal 加 ARCH=universal
+        os: [ubuntu-latest, macos-13, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' }}
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      # ── Linux: 出 deb + AppImage（bundleAppImage 一步到位）──
+      - name: Download appimagetool
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          curl -fL -o /tmp/appimagetool.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool.AppImage
+
+      - name: Build (Linux: deb + AppImage)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          APPIMAGETOOL: /tmp/appimagetool.AppImage
+        run: ./gradlew :desktopApp:bundleAppImage
+
+      # ── macOS: 出 dmg ──
+      - name: Build (macOS: dmg)
+        if: matrix.os == 'macos-13'
+        run: ./gradlew :desktopApp:packageForCurrentOS
+
+      # ── Windows: 出 msi ──
+      - name: Build (Windows: msi)
+        if: matrix.os == 'windows-latest'
+        run: ./gradlew :desktopApp:packageForCurrentOS
+
+      - name: List artifacts
+        shell: bash
+        run: |
+          echo "=== 产物 ==="
+          find desktopApp/build/compose/binaries/main -maxdepth 3 \
+            \( -name "*.deb" -o -name "*.AppImage" -o -name "*.dmg" -o -name "*.msi" \) -printf "%p (%s bytes)\n"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuantumKMP-${{ matrix.os }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            desktopApp/build/compose/binaries/main/**/*.deb
+            desktopApp/build/compose/binaries/main/**/*.AppImage
+            desktopApp/build/compose/binaries/main/**/*.dmg
+            desktopApp/build/compose/binaries/main/**/*.msi
+
+  # tag 触发才挂 Release；普通 push 只产 artifact 不发版
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Show what we got
+        run: ls -la artifacts/*/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            artifacts/**/*.deb
+            artifacts/**/*.AppImage
+            artifacts/**/*.dmg
+            artifacts/**/*.msi
