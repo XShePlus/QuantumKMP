@@ -1,0 +1,1962 @@
+package com.xshe.quantum.ui
+
+import androidx.compose.animation.*
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.*
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MenuDefaults
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.xshe.quantum.api.SseConnectionState
+import com.xshe.quantum.model.formatTime
+import com.xshe.quantum.viewmodel.QuantumViewModel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import top.yukonga.miuix.kmp.basic.*
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.extended.*
+import top.yukonga.miuix.kmp.theme.MiuixTheme
+import androidx.compose.material3.LinearProgressIndicator
+
+// ─────────────────────────────────────────────
+// Breakpoint for adaptive layout
+// ─────────────────────────────────────────────
+private val DESKTOP_BREAKPOINT = 840.dp
+
+// ─────────────────────────────────────────────
+// ChatMessageBubble (common)
+//  - 形状/配色与 Android ChatView 一致
+//  - 自己右对齐主色、他人左对齐 surfaceVariant
+//  - 入场动画：弹性缩放 + 滑入（与 Android 同步）
+//  - 桌面端：hover 高亮 + 点击用户名 @-mention
+//  - 移动端 hover/clickableUsername 传 null 即可禁用
+// ─────────────────────────────────────────────
+
+@Composable
+fun ChatMessageBubble(
+    msg: String,
+    currentUserName: String,
+    modifier: Modifier = Modifier,
+    maxBubbleWidth: Dp = 320.dp,
+    bubblePadding: Dp = 10.dp,
+    onMentionUser: ((String) -> Unit)? = null,
+) {
+    val isMe = msg.startsWith("$currentUserName:")
+    val sender = msg.substringBefore(":", "未知用户")
+    val displayMsg = if (msg.contains(":")) msg.substringAfter(":") else msg
+
+    // 入场动画：与 Android 端一致（弹性缩放 + 横向滑入）
+    val animatedProgress = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        animatedProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(
+                dampingRatio = Spring.DampingRatioMediumBouncy,
+                stiffness = Spring.StiffnessMedium
+            )
+        )
+    }
+
+    val interactionSource = remember { MutableInteractionSource() }
+    val isHovered by interactionSource.collectIsHoveredAsState()
+
+    val baseColor = if (isMe) MiuixTheme.colorScheme.primary
+    else MiuixTheme.colorScheme.surfaceVariant
+    val contentColor = if (isMe) MiuixTheme.colorScheme.onPrimary
+    else MiuixTheme.colorScheme.onSurfaceContainer
+    val bubbleShape = RoundedCornerShape(
+        topStart = 12.dp, topEnd = 12.dp,
+        bottomStart = if (isMe) 12.dp else 2.dp,
+        bottomEnd = if (isMe) 2.dp else 12.dp
+    )
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp)
+            .graphicsLayer {
+                alpha = animatedProgress.value
+                val offsetX = if (isMe) 30f else -30f
+                translationX = offsetX * (1 - animatedProgress.value)
+                scaleX = 0.8f + (0.2f * animatedProgress.value)
+                scaleY = 0.8f + (0.2f * animatedProgress.value)
+            },
+        horizontalArrangement = if (isMe) Arrangement.End else Arrangement.Start
+    ) {
+        // 桌面 hover：他人消息加一圈主色描边作为"聚焦"提示；移动端 hover 永远 false，无副作用
+        val borderColor = if (!isMe && isHovered)
+            MiuixTheme.colorScheme.primary.copy(alpha = 0.4f)
+        else Color.Transparent
+
+        Surface(
+            modifier = Modifier
+                .widthIn(max = maxBubbleWidth)
+                .hoverable(interactionSource = interactionSource)
+                .border(width = 1.dp, color = borderColor, shape = bubbleShape),
+            color = baseColor,
+            shape = bubbleShape
+        ) {
+            Column(modifier = Modifier.padding(bubblePadding)) {
+                if (!isMe) {
+                    Text(
+                        text = sender,
+                        style = MiuixTheme.textStyles.body2.copy(
+                            fontWeight = FontWeight.Bold, fontSize = 11.sp
+                        ),
+                        color = MiuixTheme.colorScheme.primary,
+                        modifier = if (onMentionUser != null) {
+                            Modifier.clickable { onMentionUser(sender) }
+                        } else Modifier
+                    )
+                    Spacer(Modifier.height(3.dp))
+                }
+                Text(
+                    text = displayMsg,
+                    color = contentColor,
+                    style = MiuixTheme.textStyles.body2
+                )
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// FirstComposeView - Onboarding
+// ─────────────────────────────────────────────
+
+@Composable
+fun FirstComposeView(
+    modifier: Modifier,
+    onConfirm: (String) -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+
+    Column(
+        modifier = modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        TextField(
+            value = name,
+            onValueChange = { name = it },
+            label = "来个名头",
+            modifier = Modifier.fillMaxWidth().padding(bottom = 24.dp),
+        )
+
+        Button(
+            onClick = { onConfirm(name) },
+            modifier = Modifier.fillMaxWidth().padding(5.dp),
+            enabled = name.isNotBlank()
+        ) {
+            Text("确认", fontSize = 16.sp)
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// MainComposeView - Adaptive layout
+// ─────────────────────────────────────────────
+
+@Composable
+fun MainComposeView(
+    modifier: Modifier,
+    viewModel: QuantumViewModel
+) {
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        if (maxWidth >= DESKTOP_BREAKPOINT) {
+            DesktopLayout(viewModel)
+        } else {
+            MobileLayout(viewModel)
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// Desktop Layout - Side panel + content area
+// ─────────────────────────────────────────────
+
+@Composable
+private fun DesktopLayout(viewModel: QuantumViewModel) {
+    Row(modifier = Modifier.fillMaxSize()) {
+        // Left sidebar - Room management (always visible)
+        DesktopSidebar(
+            viewModel = viewModel,
+            modifier = Modifier.width(320.dp).fillMaxHeight()
+        )
+
+        // Vertical divider
+        Box(
+            modifier = Modifier
+                .width(1.dp)
+                .fillMaxHeight()
+                .background(MiuixTheme.colorScheme.outline.copy(alpha = 0.15f))
+        )
+
+        // Main content area
+        Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+            // Top bar with connection status
+            DesktopTopBar(viewModel)
+
+            // Content: Chat + Music side by side when in room
+            if (viewModel.isInRoom) {
+                Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    // Chat panel
+                    DesktopChatPanel(
+                        viewModel = viewModel,
+                        modifier = Modifier.weight(1f).fillMaxHeight()
+                    )
+
+                    // Vertical divider
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .fillMaxHeight()
+                            .background(MiuixTheme.colorScheme.outline.copy(alpha = 0.3f))
+                    )
+
+                    // Music panel
+                    DesktopMusicPanel(
+                        viewModel = viewModel,
+                        modifier = Modifier.weight(1f).fillMaxHeight()
+                    )
+                }
+
+                // Player control bar at bottom
+                PlayerControlBar(viewModel)
+            } else {
+                // Not in room - show placeholder
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(
+                            imageVector = MiuixIcons.Music,
+                            contentDescription = null,
+                            modifier = Modifier.size(64.dp),
+                            tint = MiuixTheme.colorScheme.outline.copy(alpha = 0.4f)
+                        )
+                        Spacer(Modifier.height(16.dp))
+                        Text(
+                            text = "加入一个房间开始听歌",
+                            style = MiuixTheme.textStyles.body1,
+                            color = MiuixTheme.colorScheme.outline
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// Desktop Sidebar
+// ─────────────────────────────────────────────
+
+@Composable
+private fun DesktopSidebar(
+    viewModel: QuantumViewModel,
+    modifier: Modifier
+) {
+    var showPlusRoomDialog by remember { mutableStateOf(false) }
+    var showPasswordDialog by remember { mutableStateOf(false) }
+    var pendingRoomName by remember { mutableStateOf("") }
+    var showHostDropdown by remember { mutableStateOf(false) }
+    var showEditNameDialog by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(viewModel.savedHost) {
+        if (viewModel.savedHost.isNotBlank()) viewModel.refreshRooms()
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.checkVersion(254)
+    }
+
+    if (showPlusRoomDialog) {
+        PlusRoomDialog(
+            onDismissRequest = { showPlusRoomDialog = false },
+            onConfirmation = { name, maxNumber, cancelTime, password ->
+                viewModel.createRoom(name, maxNumber, cancelTime, password)
+                showPlusRoomDialog = false
+            }
+        )
+    }
+
+    if (showPasswordDialog && pendingRoomName.isNotBlank()) {
+        RoomPasswordDialog(
+            roomName = pendingRoomName,
+            onDismissRequest = { showPasswordDialog = false; pendingRoomName = "" },
+            onConfirmation = { name, password ->
+                showPasswordDialog = false
+                viewModel.enterRoom(name, password)
+                pendingRoomName = ""
+            }
+        )
+    }
+
+    if (showEditNameDialog) {
+        EditNameDialog(
+            currentName = viewModel.userName,
+            onDismissRequest = { showEditNameDialog = false },
+            onConfirmation = { newName ->
+                showEditNameDialog = false
+                viewModel.saveUserName(newName)
+            }
+        )
+    }
+
+    Column(
+        modifier = modifier
+            .background(MiuixTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f))
+            .padding(12.dp)
+    ) {
+        // Header
+        Text(
+            text = "Hi, ${viewModel.userName}",
+            style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.ExtraBold),
+            modifier = Modifier
+                .padding(bottom = 12.dp, start = 4.dp)
+                .clickable {
+                    if (viewModel.isInRoom) {
+                        scope.launch { viewModel.toast("修改名头需先退出房间") }
+                    } else {
+                        showEditNameDialog = true
+                    }
+                }
+        )
+
+        // Version update
+        if (viewModel.updateVersionName.isNotBlank()) {
+            val uriHandler = LocalUriHandler.current
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+                    .clickable { uriHandler.openUri(viewModel.updateUrl) },
+                cornerRadius = 10.dp,
+                colors = CardDefaults.defaultColors(
+                    color = MiuixTheme.colorScheme.primaryContainer
+                )
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp).fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = MiuixIcons.Update,
+                        contentDescription = null,
+                        tint = MiuixTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "新版本(${viewModel.updateVersionName})",
+                        style = MiuixTheme.textStyles.body2,
+                        color = MiuixTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
+        // Host connection
+        Column(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                TextField(
+                    value = viewModel.hostName,
+                    onValueChange = { viewModel.setHostNameInput(it) },
+                    label = "主机地址",
+                    modifier = Modifier.weight(1f),
+                )
+
+                Box {
+                    IconButton(onClick = { showHostDropdown = !showHostDropdown }, modifier = Modifier.size(36.dp)) {
+                        Icon(MiuixIcons.ExpandMore, "历史", tint = MiuixTheme.colorScheme.onSurface)
+                    }
+
+                    DropdownMenu(
+                        expanded = showHostDropdown,
+                        onDismissRequest = { showHostDropdown = false },
+                        containerColor = MiuixTheme.colorScheme.surface,
+                    ) {
+                        LaunchedEffect(showHostDropdown) {
+                            if (showHostDropdown) viewModel.checkOfficialServerReachability()
+                        }
+                        DropdownMenuItem(
+                            text = {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    val dotColor = when (viewModel.officialServerStatus) {
+                                        QuantumViewModel.OfficialServerStatus.UNKNOWN -> Color.Gray
+                                        QuantumViewModel.OfficialServerStatus.CHECKING -> Color(0xFFFFC107)
+                                        QuantumViewModel.OfficialServerStatus.REACHABLE -> Color(0xFF4CAF50)
+                                        QuantumViewModel.OfficialServerStatus.UNREACHABLE -> Color(0xFFF44336)
+                                    }
+                                    Box(Modifier.size(8.dp).background(dotColor, CircleShape))
+                                    Text("Quantum-Official")
+                                }
+                            },
+                            onClick = { showHostDropdown = false; viewModel.connectOfficial() },
+                            colors = MenuDefaults.itemColors(textColor = MiuixTheme.colorScheme.onSurface),
+                        )
+                        if (viewModel.hostHistory.isNotEmpty()) {
+                            HorizontalDivider(color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.15f))
+                            viewModel.hostHistory.forEach { host ->
+                                DropdownMenuItem(
+                                    text = { Text(host, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    onClick = { showHostDropdown = false; viewModel.setHostNameInput(host); viewModel.connect(host) },
+                                    colors = MenuDefaults.itemColors(textColor = MiuixTheme.colorScheme.onSurface),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(6.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Button(
+                    onClick = { viewModel.connect(viewModel.hostName) },
+                    modifier = Modifier.weight(1f)
+                ) { Text("连接") }
+                IconButton(onClick = { showPlusRoomDialog = true }, modifier = Modifier.size(36.dp)) {
+                    Icon(MiuixIcons.Add, "添加房间", tint = MiuixTheme.colorScheme.primary)
+                }
+                IconButton(onClick = { viewModel.refreshRooms() }, modifier = Modifier.size(36.dp)) {
+                    Icon(MiuixIcons.Refresh, "刷新", tint = MiuixTheme.colorScheme.secondary)
+                }
+            }
+        }
+
+        // Connection status
+        if (viewModel.isInRoom) {
+            ConnectionStatusChip(viewModel)
+            Spacer(Modifier.height(8.dp))
+        }
+
+        // Room list
+        if (viewModel.roomList.isEmpty() && viewModel.savedHost.isNotBlank()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("暂无房间", style = MiuixTheme.textStyles.body2, color = MiuixTheme.colorScheme.outline)
+            }
+        } else {
+            LazyColumn(modifier = Modifier.weight(1f)) {
+                items(items = viewModel.roomList, key = { it.itemHost }) { item ->
+                    ConnectListItem(
+                        listItem = item,
+                        onSelectClick = {
+                            if (viewModel.isCanSelected && !item.isSelected) {
+                                pendingRoomName = item.itemHost
+                                showPasswordDialog = true
+                            } else if (!viewModel.isCanSelected && item.isSelected) {
+                                viewModel.exitRoom()
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// Connection Status Chip
+// ─────────────────────────────────────────────
+
+@Composable
+private fun ConnectionStatusChip(viewModel: QuantumViewModel) {
+    val state = viewModel.sseConnectionState
+    if (state == SseConnectionState.CONNECTING) return
+    val (text, color) = when (state) {
+        SseConnectionState.CONNECTED -> "已同步" to Color(0xFF4CAF50)
+        SseConnectionState.RECONNECTING -> "重连中..." to Color(0xFFFF9800)
+        SseConnectionState.DISCONNECTED -> "未连接" to Color.Gray
+        SseConnectionState.CONNECTING -> "" to Color.Transparent
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(color.copy(alpha = 0.1f), RoundedCornerShape(8.dp))
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Box(Modifier.size(8.dp).background(color, CircleShape))
+        Text(text, style = MiuixTheme.textStyles.body2, color = color)
+    }
+}
+
+// ─────────────────────────────────────────────
+// Desktop Top Bar
+// ─────────────────────────────────────────────
+
+@Composable
+private fun DesktopTopBar(viewModel: QuantumViewModel) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .background(MiuixTheme.colorScheme.surface)
+            .padding(horizontal = 16.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = if (viewModel.isInRoom) {
+                    "${viewModel.roomName}  (${viewModel.roomNumbers.present_number}/${viewModel.roomNumbers.max_number})"
+                } else "QuantumKMP",
+                style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.Bold),
+                color = MiuixTheme.colorScheme.onSurface
+            )
+
+            if (viewModel.isInRoom && viewModel.sseConnectionState != SseConnectionState.CONNECTING) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val state = viewModel.sseConnectionState
+                    val dotColor = when (state) {
+                        SseConnectionState.CONNECTED -> Color(0xFF4CAF50)
+                        SseConnectionState.RECONNECTING -> Color(0xFFFF9800)
+                        SseConnectionState.DISCONNECTED -> Color.Gray
+                        SseConnectionState.CONNECTING -> Color.Transparent
+                    }
+                    Box(Modifier.size(8.dp).background(dotColor, CircleShape))
+                    Text(
+                        text = when (state) {
+                            SseConnectionState.CONNECTED -> "已同步"
+                            SseConnectionState.RECONNECTING -> "重连中"
+                            SseConnectionState.DISCONNECTED -> "离线"
+                            SseConnectionState.CONNECTING -> ""
+                        },
+                        style = MiuixTheme.textStyles.body2,
+                        color = dotColor
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// Desktop Chat Panel
+// ─────────────────────────────────────────────
+
+@Composable
+private fun DesktopChatPanel(
+    viewModel: QuantumViewModel,
+    modifier: Modifier
+) {
+    var inputMessage by remember { mutableStateOf("") }
+    val userName = viewModel.userName
+    val lazyListState = rememberLazyListState()
+    val messageCount = viewModel.messageList.size
+
+    LaunchedEffect(messageCount) {
+        if (messageCount > 0) lazyListState.animateScrollToItem(0)
+    }
+
+    Column(modifier = modifier.padding(horizontal = 12.dp)) {
+        // Header
+        Text(
+            text = "聊天",
+            modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
+            style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.Bold),
+        )
+
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            state = lazyListState,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            reverseLayout = true,
+        ) {
+            itemsIndexed(
+                items = viewModel.messageList.reversed(),
+                key = { index, msg -> "${viewModel.messageList.size - 1 - index}-${msg.hashCode()}" }
+            ) { _, msg ->
+                ChatMessageBubble(
+                    msg = msg,
+                    currentUserName = userName,
+                    maxBubbleWidth = 320.dp,
+                    bubblePadding = 10.dp,
+                    onMentionUser = { mentioned ->
+                        // 桌面：点击用户名 → 在输入框插入 "@用户名 "
+                        val cur = inputMessage
+                        val mention = "@$mentioned "
+                        inputMessage = if (cur.isBlank()) mention else "$cur $mention"
+                    },
+                )
+            }
+        }
+
+        // Input
+        Row(
+            modifier = Modifier.padding(vertical = 8.dp).fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextField(
+                value = inputMessage,
+                onValueChange = { inputMessage = it },
+                label = "说点什么...",
+                useLabelAsPlaceholder = true,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            IconButton(
+                onClick = {
+                    if (inputMessage.isNotBlank()) {
+                        viewModel.sendMessage(inputMessage)
+                        inputMessage = ""
+                    }
+                },
+                modifier = Modifier.background(MiuixTheme.colorScheme.primary, CircleShape)
+            ) {
+                Icon(MiuixIcons.Send, "发送", tint = MiuixTheme.colorScheme.onPrimary)
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// Desktop Music Panel
+// ─────────────────────────────────────────────
+
+@Composable
+private fun DesktopMusicPanel(
+    viewModel: QuantumViewModel,
+    modifier: Modifier
+) {
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val currentDisplayList = viewModel.currentDisplayList()
+
+    LaunchedEffect(viewModel.isExampleMode, viewModel.roomName, viewModel.savedHost) {
+        if (viewModel.isExampleMode) {
+            if (viewModel.exampleMusicList.isEmpty()) viewModel.loadExampleMusicList(1)
+        } else {
+            viewModel.loadRoomMusicList()
+        }
+    }
+
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index }
+            .collect { lastVisibleIndex ->
+                if (lastVisibleIndex == null) return@collect
+                if (viewModel.isExampleMode && viewModel.searchQuery.isNotBlank()) {
+                    if (!viewModel.searchIsLoading && viewModel.searchHasMore &&
+                        lastVisibleIndex >= viewModel.searchResultList.size - 1
+                    ) viewModel.loadMoreSearch()
+                } else if (viewModel.isExampleMode && viewModel.searchQuery.isBlank()) {
+                    if (!viewModel.isLoadingMusic && viewModel.exampleHasMore &&
+                        lastVisibleIndex >= viewModel.exampleMusicList.size - 1
+                    ) viewModel.loadMoreExample()
+                }
+            }
+    }
+
+    Column(modifier = modifier.padding(horizontal = 12.dp)) {
+        // Header with controls
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = if (viewModel.isExampleMode) "模板音乐库" else "房间音乐",
+                style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.Bold)
+            )
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (!viewModel.isExampleMode) {
+                    var isPicking by remember { mutableStateOf(false) }
+                    IconButton(
+                        onClick = {
+                            isPicking = true
+                            scope.launch {
+                                val files = viewModel.filePicker.pickFiles()
+                                if (files.isNotEmpty()) viewModel.uploadFiles(files)
+                                isPicking = false
+                            }
+                        },
+                        enabled = !isPicking && !viewModel.isUploading,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(MiuixIcons.Add, "上传", tint = MiuixTheme.colorScheme.primary)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.combinedClickable(
+                        onClick = { viewModel.toggleExampleMode(!viewModel.isExampleMode) },
+                        indication = LocalIndication.current,
+                        interactionSource = remember { MutableInteractionSource() }
+                    ),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("模板", style = MiuixTheme.textStyles.body2, modifier = Modifier.padding(end = 4.dp))
+                    Switch(
+                        checked = viewModel.isExampleMode,
+                        onCheckedChange = { viewModel.toggleExampleMode(it) },
+                        modifier = Modifier.scale(0.85f)
+                    )
+                }
+            }
+        }
+
+        // Upload progress
+        if (viewModel.isUploading) {
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                cornerRadius = 8.dp,
+                colors = CardDefaults.defaultColors(color = MiuixTheme.colorScheme.surfaceVariant)
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text(
+                        text = "正在上传: ${viewModel.uploadFileName}",
+                        style = MiuixTheme.textStyles.body2,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(progress = { viewModel.uploadProgress }, modifier = Modifier.fillMaxWidth())
+                }
+            }
+        }
+
+        // Search (example mode)
+        if (viewModel.isExampleMode) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = {
+                    scope.launch {
+                        viewModel.clearExampleMusicCache()
+                        viewModel.loadExampleMusicList(1)
+                    }
+                }, modifier = Modifier.size(32.dp)) {
+                    Icon(MiuixIcons.Refresh, "刷新")
+                }
+                TextField(
+                    value = viewModel.searchQuery,
+                    onValueChange = { viewModel.updateSearchQuery(it) },
+                    label = "搜索...",
+                    useLabelAsPlaceholder = true,
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                )
+            }
+        }
+
+        // Music list
+        LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth(), state = listState) {
+            items(items = currentDisplayList, key = { it }) { fileName ->
+                MusicItem(
+                    fileName = fileName,
+                    coverUrl = viewModel.getCoverUrl(fileName),
+                    isThisTrack = viewModel.currentPlayingTrack == fileName,
+                    isPlaying = viewModel.isPlaying,
+                    onPlayClick = { viewModel.playTrack(fileName, viewModel.isExampleMode) }
+                )
+            }
+
+            if (viewModel.isExampleMode && viewModel.searchQuery.isNotBlank() && viewModel.searchHasMore) {
+                item(key = "search_load_more") {
+                    LoadMoreItem(isLoading = viewModel.searchIsLoading, onLoadMore = { viewModel.loadMoreSearch() })
+                }
+            } else if (viewModel.isExampleMode && viewModel.searchQuery.isBlank() && viewModel.exampleHasMore) {
+                item(key = "load_more") {
+                    LoadMoreItem(isLoading = viewModel.isLoadingMusic, onLoadMore = { viewModel.loadMoreExample() })
+                }
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// Mobile Layout - Tab-based navigation
+// ─────────────────────────────────────────────
+
+@Composable
+private fun MobileLayout(viewModel: QuantumViewModel) {
+    val savedHost = viewModel.savedHost
+    val roomNumbers = viewModel.roomNumbers
+    val isCanSelected = viewModel.isCanSelected
+    val roomName = viewModel.roomName
+    var showEditNameDialog by remember { mutableStateOf(false) }
+
+    if (showEditNameDialog) {
+        EditNameDialog(
+            currentName = viewModel.userName,
+            onDismissRequest = { showEditNameDialog = false },
+            onConfirmation = { newName ->
+                showEditNameDialog = false
+                viewModel.saveUserName(newName)
+            }
+        )
+    }
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        bottomBar = {
+            key(isCanSelected) {
+                NavigationBar {
+                    NavigationBarItem(
+                        selected = viewModel.selectedTab == 0,
+                        onClick = { viewModel.selectTab(0) },
+                        icon = MiuixIcons.Store,
+                        label = "主机"
+                    )
+                    NavigationBarItem(
+                        selected = viewModel.selectedTab == 1,
+                        onClick = { viewModel.selectTab(1) },
+                        icon = MiuixIcons.Messages,
+                        label = "聊天",
+                        enabled = !isCanSelected
+                    )
+                    NavigationBarItem(
+                        selected = viewModel.selectedTab == 2,
+                        onClick = { viewModel.selectTab(2) },
+                        icon = MiuixIcons.Music,
+                        label = "音乐",
+                        enabled = !isCanSelected
+                    )
+                }
+            }
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .padding(bottom = innerPadding.calculateBottomPadding())
+                .fillMaxSize()
+        ) {
+            // Top bar
+            Box(
+                modifier = Modifier.fillMaxWidth().background(MiuixTheme.colorScheme.surface)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (viewModel.selectedTab == 0) "Hi, ${viewModel.userName}" else {
+                            if (roomName.isBlank()) "未连接"
+                            else "$roomName(${roomNumbers.present_number}/${roomNumbers.max_number})"
+                        },
+                        style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.ExtraBold),
+                        color = MiuixTheme.colorScheme.onSurface,
+                        modifier = if (viewModel.selectedTab == 0)
+                            Modifier.clickable {
+                                if (viewModel.isInRoom) {
+                                    viewModel.toast("修改名头需先退出房间")
+                                } else {
+                                    showEditNameDialog = true
+                                }
+                            }
+                        else Modifier
+                    )
+
+                    // Connection status indicator
+                    if (viewModel.isInRoom && viewModel.sseConnectionState != SseConnectionState.CONNECTING) {
+                        val state = viewModel.sseConnectionState
+                        val dotColor = when (state) {
+                            SseConnectionState.CONNECTED -> Color(0xFF4CAF50)
+                            SseConnectionState.RECONNECTING -> Color(0xFFFF9800)
+                            SseConnectionState.DISCONNECTED -> Color.Gray
+                            SseConnectionState.CONNECTING -> Color.Transparent
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Box(Modifier.size(6.dp).background(dotColor, CircleShape))
+                            Text(
+                                text = when (state) {
+                                    SseConnectionState.CONNECTED -> "同步"
+                                    SseConnectionState.RECONNECTING -> "重连"
+                                    SseConnectionState.DISCONNECTED -> "离线"
+                                    SseConnectionState.CONNECTING -> ""
+                                },
+                                style = MiuixTheme.textStyles.body2.copy(fontSize = 11.sp),
+                                color = dotColor
+                            )
+                        }
+                    }
+                }
+            }
+
+            key(savedHost) {
+                AnimatedContent(
+                    targetState = viewModel.selectedTab,
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    transitionSpec = {
+                        val direction = if (targetState > initialState) 1 else -1
+                        (slideInHorizontally(
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                stiffness = Spring.StiffnessLow
+                            ),
+                            initialOffsetX = { fullWidth -> direction * fullWidth / 3 }
+                        ) + fadeIn(animationSpec = tween(200, delayMillis = 30)))
+                            .togetherWith(
+                                slideOutHorizontally(
+                                    animationSpec = tween(180, easing = FastOutSlowInEasing),
+                                    targetOffsetX = { fullWidth -> -direction * fullWidth / 3 }
+                                ) + fadeOut(animationSpec = tween(120))
+                            )
+                    },
+                    label = "TabAnimation"
+                ) { targetTab ->
+                    when (targetTab) {
+                        0 -> HostList(viewModel)
+                        1 -> ChatView(viewModel)
+                        2 -> MusicView(viewModel)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// HostList - Server & room management (mobile)
+// ─────────────────────────────────────────────
+
+@Composable
+fun HostList(viewModel: QuantumViewModel) {
+    var showPlusRoomDialog by remember { mutableStateOf(false) }
+    var showPasswordDialog by remember { mutableStateOf(false) }
+    var pendingRoomName by remember { mutableStateOf("") }
+    var showHostDropdown by remember { mutableStateOf(false) }
+    var showEditNameDialog by remember { mutableStateOf(false) }
+    val uriHandler = LocalUriHandler.current
+
+    LaunchedEffect(viewModel.savedHost) {
+        if (viewModel.savedHost.isNotBlank()) {
+            viewModel.refreshRooms()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.checkVersion(254)
+    }
+
+    if (showPlusRoomDialog) {
+        PlusRoomDialog(
+            onDismissRequest = { showPlusRoomDialog = false },
+            onConfirmation = { name, maxNumber, cancelTime, password ->
+                viewModel.createRoom(name, maxNumber, cancelTime, password)
+                showPlusRoomDialog = false
+            }
+        )
+    }
+
+    if (showPasswordDialog && pendingRoomName.isNotBlank()) {
+        RoomPasswordDialog(
+            roomName = pendingRoomName,
+            onDismissRequest = {
+                showPasswordDialog = false
+                pendingRoomName = ""
+            },
+            onConfirmation = { name, password ->
+                showPasswordDialog = false
+                viewModel.enterRoom(name, password)
+                pendingRoomName = ""
+            }
+        )
+    }
+
+    if (showEditNameDialog) {
+        EditNameDialog(
+            currentName = viewModel.userName,
+            onDismissRequest = { showEditNameDialog = false },
+            onConfirmation = { newName ->
+                showEditNameDialog = false
+                viewModel.saveUserName(newName)
+            }
+        )
+    }
+
+    Column {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, top = 15.dp, bottom = 0.dp, end = 12.dp)
+                .height(IntrinsicSize.Min),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Column(
+                modifier = Modifier.fillMaxHeight(),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                IconButton(
+                    onClick = { showPlusRoomDialog = true },
+                    modifier = Modifier.size(24.dp).weight(1f)
+                ) {
+                    Icon(
+                        imageVector = MiuixIcons.Add,
+                        contentDescription = "添加",
+                        tint = MiuixTheme.colorScheme.primary
+                    )
+                }
+                IconButton(
+                    onClick = { viewModel.refreshRooms() },
+                    modifier = Modifier.size(24.dp).weight(1f)
+                ) {
+                    Icon(
+                        imageVector = MiuixIcons.Refresh,
+                        contentDescription = "刷新",
+                        tint = MiuixTheme.colorScheme.secondary
+                    )
+                }
+            }
+
+            Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                TextField(
+                    value = viewModel.hostName,
+                    onValueChange = { viewModel.setHostNameInput(it) },
+                    label = "主机地址",
+                    modifier = Modifier.fillMaxSize(),
+                )
+
+                DropdownMenu(
+                    expanded = showHostDropdown,
+                    onDismissRequest = { showHostDropdown = false },
+                    containerColor = MiuixTheme.colorScheme.surface,
+                ) {
+                    LaunchedEffect(showHostDropdown) {
+                        if (showHostDropdown) {
+                            viewModel.checkOfficialServerReachability()
+                        }
+                    }
+
+                    DropdownMenuItem(
+                        text = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                val dotColor = when (viewModel.officialServerStatus) {
+                                    QuantumViewModel.OfficialServerStatus.UNKNOWN -> Color.Gray
+                                    QuantumViewModel.OfficialServerStatus.CHECKING -> Color(0xFFFFC107)
+                                    QuantumViewModel.OfficialServerStatus.REACHABLE -> Color(0xFF4CAF50)
+                                    QuantumViewModel.OfficialServerStatus.UNREACHABLE -> Color(0xFFF44336)
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .background(dotColor, CircleShape)
+                                )
+                                Text("Quantum-Official")
+                            }
+                        },
+                        onClick = {
+                            showHostDropdown = false
+                            viewModel.connectOfficial()
+                        },
+                        colors = MenuDefaults.itemColors(textColor = MiuixTheme.colorScheme.onSurface),
+                    )
+                    if (viewModel.hostHistory.isNotEmpty()) {
+                        HorizontalDivider(color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.15f))
+                        viewModel.hostHistory.forEach { host ->
+                            DropdownMenuItem(
+                                text = { Text(host) },
+                                onClick = {
+                                    showHostDropdown = false
+                                    viewModel.setHostNameInput(host)
+                                    viewModel.connect(host)
+                                },
+                                colors = MenuDefaults.itemColors(textColor = MiuixTheme.colorScheme.onSurface),
+                            )
+                        }
+                    }
+                }
+            }
+
+            IconButton(
+                onClick = { showHostDropdown = !showHostDropdown },
+                modifier = Modifier.fillMaxHeight()
+            ) {
+                Icon(
+                    imageVector = MiuixIcons.ExpandMore,
+                    contentDescription = "历史记录",
+                    tint = MiuixTheme.colorScheme.onSurface
+                )
+            }
+
+            Button(
+                onClick = { viewModel.connect(viewModel.hostName) },
+                modifier = Modifier.fillMaxHeight(),
+            ) {
+                Text("连接")
+            }
+        }
+
+        if (viewModel.updateVersionName.isNotBlank()) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .clickable { uriHandler.openUri(viewModel.updateUrl) },
+                cornerRadius = 12.dp,
+                colors = CardDefaults.defaultColors(
+                    color = MiuixTheme.colorScheme.primaryContainer
+                )
+            ) {
+                Row(
+                    modifier = Modifier.padding(16.dp).fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = MiuixIcons.Update,
+                        contentDescription = null,
+                        tint = MiuixTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "新版本(${viewModel.updateVersionName})",
+                        style = MiuixTheme.textStyles.body1,
+                        color = MiuixTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
+        if (viewModel.roomList.isEmpty() && viewModel.savedHost.isNotBlank()) {
+            Box(
+                modifier = Modifier.fillMaxSize().padding(top = 40.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "主机内暂无房间",
+                    style = MiuixTheme.textStyles.body1,
+                    color = MiuixTheme.colorScheme.outline
+                )
+            }
+        } else {
+            LazyColumn(Modifier.padding(horizontal = 17.dp, vertical = 8.dp)) {
+                items(
+                    items = viewModel.roomList,
+                    key = { it.itemHost }
+                ) { item ->
+                    ConnectListItem(
+                        listItem = item,
+                        onSelectClick = {
+                            if (viewModel.isCanSelected && !item.isSelected) {
+                                pendingRoomName = item.itemHost
+                                showPasswordDialog = true
+                            } else if (!viewModel.isCanSelected && item.isSelected) {
+                                viewModel.exitRoom()
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// ConnectListItem
+// ─────────────────────────────────────────────
+
+@Composable
+fun ConnectListItem(
+    listItem: com.xshe.quantum.model.ListItem,
+    onSelectClick: () -> Unit
+) {
+    val isSelected = listItem.isSelected
+    val borderColor = if (isSelected) MiuixTheme.colorScheme.primary
+    else MiuixTheme.colorScheme.outline.copy(alpha = 0.3f)
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp, horizontal = 4.dp)
+            .border(1.dp, borderColor, RoundedCornerShape(12.dp)),
+        cornerRadius = 12.dp,
+        colors = CardDefaults.defaultColors(
+            color = if (isSelected) MiuixTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+            else MiuixTheme.colorScheme.surface
+        ),
+        onClick = onSelectClick
+    ) {
+        Row(
+            modifier = Modifier.padding(16.dp).fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text(text = listItem.itemHost, style = MiuixTheme.textStyles.body1)
+                if (isSelected) {
+                    Text(
+                        text = "已加入此房间",
+                        style = MiuixTheme.textStyles.body2,
+                        color = MiuixTheme.colorScheme.primary
+                    )
+                }
+            }
+            if (!isSelected) {
+                Text(
+                    text = listItem.itemStatus,
+                    color = if (listItem.itemStatus == "√") Color(0xFF4CAF50) else Color.Gray,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// PlusRoomDialog
+// ─────────────────────────────────────────────
+
+@Composable
+fun PlusRoomDialog(
+    onDismissRequest: () -> Unit,
+    onConfirmation: (String, Int, Int, String) -> Unit,
+) {
+    var roomName by remember { mutableStateOf("") }
+    var maxNumber by remember { mutableStateOf(2f) }
+    var cancelTime by remember { mutableStateOf(60f) }
+    var password by remember { mutableStateOf("") }
+
+    Dialog(onDismissRequest = onDismissRequest) {
+        Card(
+            modifier = Modifier.fillMaxWidth(0.9f).height(450.dp).padding(16.dp),
+            cornerRadius = 16.dp,
+        ) {
+            Column(
+                modifier = Modifier.fillMaxSize().padding(20.dp)
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f).fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text("添加房间", fontSize = 23.sp, modifier = Modifier.padding(bottom = 24.dp))
+
+                    TextField(
+                        value = roomName,
+                        onValueChange = { roomName = it },
+                        label = "房间名称",
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+                    )
+
+                    TextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = "房间密码",
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+                    )
+
+                    Text("最大人数 (${maxNumber.toInt()})", fontSize = 15.sp)
+                    Slider(
+                        value = maxNumber,
+                        valueRange = 1f..16f,
+                        onValueChange = { maxNumber = it },
+                        modifier = Modifier.fillMaxWidth(0.9f)
+                    )
+
+                    Text("取消时间 (${cancelTime.toInt()}分钟)", fontSize = 15.sp)
+                    Slider(
+                        value = cancelTime,
+                        valueRange = 10f..240f,
+                        onValueChange = { cancelTime = it },
+                        modifier = Modifier.fillMaxWidth(0.9f)
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(onClick = onDismissRequest, text = "取消")
+                    TextButton(
+                        onClick = { onConfirmation(roomName, maxNumber.toInt(), cancelTime.toInt(), password) },
+                        text = "确认添加"
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// EditNameDialog
+// ─────────────────────────────────────────────
+
+@Composable
+fun EditNameDialog(
+    currentName: String,
+    onDismissRequest: () -> Unit,
+    onConfirmation: (String) -> Unit,
+) {
+    var name by remember { mutableStateOf(currentName) }
+
+    Dialog(onDismissRequest = onDismissRequest) {
+        Card(
+            modifier = Modifier.fillMaxWidth(0.9f).padding(16.dp),
+            cornerRadius = 16.dp,
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(20.dp)
+            ) {
+                Text("修改名头", fontSize = 23.sp, modifier = Modifier.padding(bottom = 16.dp))
+                TextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = "名头",
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    TextButton(onClick = onDismissRequest, text = "取消")
+                    TextButton(
+                        onClick = { onConfirmation(name.trim()) },
+                        text = "确认",
+                        enabled = name.isNotBlank()
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// RoomPasswordDialog
+// ─────────────────────────────────────────────
+
+@Composable
+fun RoomPasswordDialog(
+    roomName: String,
+    onDismissRequest: () -> Unit,
+    onConfirmation: (String, String) -> Unit,
+) {
+    var password by remember { mutableStateOf("") }
+    Dialog(onDismissRequest = onDismissRequest) {
+        Card(
+            modifier = Modifier.fillMaxWidth(0.9f).height(280.dp).padding(16.dp),
+            cornerRadius = 16.dp,
+        ) {
+            Column(
+                modifier = Modifier.fillMaxSize().padding(24.dp)
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f).fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Text("加入房间: $roomName", fontSize = 20.sp, modifier = Modifier.padding(bottom = 16.dp))
+                    TextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = "房间密码",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(onClick = onDismissRequest, text = "取消")
+                    TextButton(onClick = { onConfirmation(roomName, password) }, text = "加入")
+                }
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// ChatView (mobile)
+// ─────────────────────────────────────────────
+
+@Composable
+fun ChatView(viewModel: QuantumViewModel) {
+    var inputMessage by remember { mutableStateOf("") }
+    val userName = viewModel.userName
+    val lazyListState = rememberLazyListState()
+    val messageCount = viewModel.messageList.size
+
+    LaunchedEffect(messageCount) {
+        if (messageCount > 0) lazyListState.animateScrollToItem(0)
+    }
+
+    Column(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp)
+    ) {
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            state = lazyListState,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            reverseLayout = true,
+        ) {
+            itemsIndexed(
+                items = viewModel.messageList.reversed(),
+                key = { index, msg -> "${viewModel.messageList.size - 1 - index}-${msg.hashCode()}" }
+            ) { _, msg ->
+                ChatMessageBubble(
+                    msg = msg,
+                    currentUserName = userName,
+                    maxBubbleWidth = 280.dp,
+                    bubblePadding = 12.dp,
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.navigationBarsPadding().padding(vertical = 12.dp).fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextField(
+                value = inputMessage,
+                onValueChange = { inputMessage = it },
+                label = "说点什么...",
+                useLabelAsPlaceholder = true,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+
+            var isSendPressed by remember { mutableStateOf(false) }
+            val sendScaleF by animateFloatAsState(
+                targetValue = if (isSendPressed) 0.85f else 1f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessHigh
+                ),
+                label = "sendScaleAnim"
+            )
+            val coroutineScope = rememberCoroutineScope()
+            IconButton(
+                onClick = {
+                    if (inputMessage.isNotBlank()) {
+                        isSendPressed = true
+                        coroutineScope.launch {
+                            delay(120)
+                            isSendPressed = false
+                        }
+                        viewModel.sendMessage(inputMessage)
+                        inputMessage = ""
+                    }
+                },
+                modifier = Modifier
+                    .graphicsLayer { scaleX = sendScaleF; scaleY = sendScaleF }
+                    .background(MiuixTheme.colorScheme.primary, CircleShape)
+            ) {
+                Icon(
+                    imageVector = MiuixIcons.Send,
+                    contentDescription = "发送",
+                    tint = MiuixTheme.colorScheme.onPrimary
+                )
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// MusicView (mobile)
+// ─────────────────────────────────────────────
+
+@Composable
+fun MusicView(viewModel: QuantumViewModel) {
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val currentDisplayList = viewModel.currentDisplayList()
+
+    LaunchedEffect(viewModel.isExampleMode, viewModel.roomName, viewModel.savedHost) {
+        if (viewModel.isExampleMode) {
+            if (viewModel.exampleMusicList.isEmpty()) {
+                viewModel.loadExampleMusicList(1)
+            }
+        } else {
+            viewModel.loadRoomMusicList()
+        }
+    }
+
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index }
+            .collect { lastVisibleIndex ->
+                if (lastVisibleIndex == null) return@collect
+                if (viewModel.isExampleMode && viewModel.searchQuery.isNotBlank()) {
+                    if (!viewModel.searchIsLoading && viewModel.searchHasMore &&
+                        lastVisibleIndex >= viewModel.searchResultList.size - 1
+                    ) {
+                        viewModel.loadMoreSearch()
+                    }
+                } else if (viewModel.isExampleMode && viewModel.searchQuery.isBlank()) {
+                    if (!viewModel.isLoadingMusic && viewModel.exampleHasMore &&
+                        lastVisibleIndex >= viewModel.exampleMusicList.size - 1
+                    ) {
+                        viewModel.loadMoreExample()
+                    }
+                }
+            }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .padding(top = 16.dp, end = 16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                if (!viewModel.isExampleMode) {
+                    var isPicking by remember { mutableStateOf(false) }
+
+                    IconButton(
+                        onClick = {
+                            isPicking = true
+                            scope.launch {
+                                val files = viewModel.filePicker.pickFiles()
+                                if (files.isNotEmpty()) {
+                                    viewModel.uploadFiles(files)
+                                }
+                                isPicking = false
+                            }
+                        },
+                        enabled = !isPicking && !viewModel.isUploading
+                    ) {
+                        Icon(
+                            imageVector = MiuixIcons.Add,
+                            contentDescription = "上传音乐",
+                            tint = MiuixTheme.colorScheme.primary
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.combinedClickable(
+                        onClick = { viewModel.toggleExampleMode(!viewModel.isExampleMode) },
+                        indication = LocalIndication.current,
+                        interactionSource = remember { MutableInteractionSource() }
+                    ),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    Text("模板音乐库", modifier = Modifier.padding(end = 16.dp))
+                    Switch(
+                        checked = viewModel.isExampleMode,
+                        onCheckedChange = { viewModel.toggleExampleMode(it) },
+                        modifier = Modifier.scale(1.1f),
+                    )
+                }
+            }
+        }
+
+        if (viewModel.isUploading) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                cornerRadius = 12.dp,
+                colors = CardDefaults.defaultColors(
+                    color = MiuixTheme.colorScheme.surfaceVariant
+                )
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp)
+                ) {
+                    Text(
+                        text = "正在上传: ${viewModel.uploadFileName}",
+                        style = MiuixTheme.textStyles.body2,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = { viewModel.uploadProgress },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        }
+
+        if (viewModel.isExampleMode) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = {
+                    scope.launch {
+                        viewModel.clearExampleMusicCache()
+                        viewModel.loadExampleMusicList(1)
+                    }
+                }) {
+                    Icon(
+                        imageVector = MiuixIcons.Refresh,
+                        contentDescription = "刷新"
+                    )
+                }
+                TextField(
+                    value = viewModel.searchQuery,
+                    onValueChange = { viewModel.updateSearchQuery(it) },
+                    label = "搜索模板歌曲...",
+                    useLabelAsPlaceholder = true,
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                )
+            }
+
+            if (viewModel.isSearching && viewModel.searchResultList.isEmpty()) {
+                Box(
+                    modifier = Modifier.fillMaxWidth().padding(top = 32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "未找到「${viewModel.searchQuery}」相关歌曲",
+                        style = MiuixTheme.textStyles.body2,
+                        color = MiuixTheme.colorScheme.outline
+                    )
+                }
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            state = listState,
+        ) {
+            items(
+                items = currentDisplayList,
+                key = { it }
+            ) { fileName ->
+                MusicItem(
+                    fileName = fileName,
+                    coverUrl = viewModel.getCoverUrl(fileName),
+                    isThisTrack = viewModel.currentPlayingTrack == fileName,
+                    isPlaying = viewModel.isPlaying,
+                    onPlayClick = { viewModel.playTrack(fileName, viewModel.isExampleMode) }
+                )
+            }
+
+            if (viewModel.isExampleMode && viewModel.searchQuery.isNotBlank() && viewModel.searchHasMore) {
+                item(key = "search_load_more") {
+                    LoadMoreItem(
+                        isLoading = viewModel.searchIsLoading,
+                        onLoadMore = { viewModel.loadMoreSearch() }
+                    )
+                }
+            } else if (viewModel.isExampleMode && viewModel.searchQuery.isBlank() && viewModel.exampleHasMore) {
+                item(key = "load_more") {
+                    LoadMoreItem(
+                        isLoading = viewModel.isLoadingMusic,
+                        onLoadMore = { viewModel.loadMoreExample() }
+                    )
+                }
+            }
+        }
+
+        PlayerControlBar(viewModel)
+    }
+}
+
+@Composable
+private fun LoadMoreItem(isLoading: Boolean, onLoadMore: () -> Unit) {
+    Box(
+        modifier = Modifier.fillMaxWidth().padding(16.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        if (isLoading) {
+            CircularProgressIndicator(modifier = Modifier.size(24.dp))
+        } else {
+            TextButton(onClick = onLoadMore, text = "加载更多")
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// MusicItem
+// ─────────────────────────────────────────────
+
+@Composable
+fun MusicItem(
+    fileName: String,
+    coverUrl: String?,
+    isThisTrack: Boolean,
+    isPlaying: Boolean,
+    onPlayClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .background(
+                if (isThisTrack) MiuixTheme.colorScheme.primaryContainer.copy(alpha = 0.3f)
+                else Color.Transparent,
+                RoundedCornerShape(8.dp)
+            )
+            .clickable { onPlayClick() }
+            .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        val coverState = coverUrl?.let { CoverImageLoader.rememberCoverImage(it) }
+        val coverBitmap = coverState?.bitmap
+
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(MiuixTheme.colorScheme.surface),
+            contentAlignment = Alignment.Center
+        ) {
+            if (coverBitmap != null) {
+                Image(
+                    bitmap = coverBitmap,
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop
+                )
+            } else if (coverState?.isLoading == true) {
+                CircularProgressIndicator(modifier = Modifier.size(24.dp))
+            } else {
+                Icon(
+                    imageVector = MiuixIcons.Music,
+                    contentDescription = null,
+                    tint = MiuixTheme.colorScheme.primary
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.width(16.dp))
+
+        Text(
+            text = fileName,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MiuixTheme.textStyles.body1,
+            fontWeight = if (isThisTrack) FontWeight.Bold else FontWeight.Normal
+        )
+
+        IconButton(onClick = onPlayClick) {
+            Icon(
+                imageVector = if (isThisTrack && isPlaying)
+                    MiuixIcons.Pause
+                else
+                    MiuixIcons.Play,
+                contentDescription = null
+            )
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// LoadingDialog
+// ─────────────────────────────────────────────
+
+@Composable
+fun LoadingDialog() {
+    Dialog(
+        onDismissRequest = { },
+        properties = DialogProperties(
+            dismissOnBackPress = false,
+            dismissOnClickOutside = false
+        )
+    ) {
+        Box(
+            modifier = Modifier
+                .background(MiuixTheme.colorScheme.surface, RoundedCornerShape(16.dp))
+                .padding(24.dp)
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                CircularProgressIndicator()
+                Spacer(modifier = Modifier.height(16.dp))
+                Text("正在上传，请稍候...", style = MiuixTheme.textStyles.body2)
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// PlayerControlBar
+// ─────────────────────────────────────────────
+
+@Composable
+fun PlayerControlBar(viewModel: QuantumViewModel) {
+    var currentPos by remember { mutableStateOf(0f) }
+    var isDragging by remember { mutableStateOf(false) }
+    val player = viewModel.audioPlayer
+    val duration = remember(player?.duration) {
+        (player?.duration ?: 0).toFloat().coerceAtLeast(1f)
+    }
+
+    LaunchedEffect(viewModel.isPlaying, player) {
+        if (viewModel.isPlaying && player != null) {
+            while (viewModel.isPlaying) {
+                if (!isDragging) {
+                    currentPos = player.currentPosition.toFloat()
+                }
+                delay(1000)
+            }
+        } else {
+            player?.let { currentPos = it.currentPosition.toFloat() }
+        }
+    }
+
+    val pulseScale by animateFloatAsState(
+        targetValue = if (viewModel.isPlaying) 1.05f else 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(800, easing = EaseInOutQuad),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pulseScale"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
+            .background(MiuixTheme.colorScheme.surface)
+            .padding(horizontal = 20.dp)
+            .padding(top = 12.dp, bottom = 28.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Slider(
+                value = currentPos,
+                onValueChange = {
+                    isDragging = true
+                    currentPos = it
+                },
+                onValueChangeFinished = {
+                    isDragging = false
+                    viewModel.seekTo(currentPos.toInt())
+                },
+                valueRange = 0f..duration,
+                modifier = Modifier.height(32.dp)
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(formatTime(currentPos.toInt()), style = MiuixTheme.textStyles.body2)
+                Text(formatTime(duration.toInt()), style = MiuixTheme.textStyles.body2)
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (viewModel.currentPlayingTrack.isNotBlank()) viewModel.currentPlayingTrack
+                    else "未选择曲目",
+                    style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.ExtraBold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (viewModel.isPlaying) "正在播放" else "暂停中",
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.primary
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val currentList = viewModel.currentDisplayList()
+                val currentIndex = if (viewModel.currentPlayingTrack.isNotBlank()) {
+                    currentList.indexOf(viewModel.currentPlayingTrack)
+                } else -1
+
+                IconButton(
+                    onClick = { viewModel.playPrevious() },
+                    enabled = currentIndex > 0
+                ) {
+                    Icon(
+                        imageVector = MiuixIcons.ChevronBackward,
+                        contentDescription = "上一首",
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .graphicsLayer {
+                            scaleX = pulseScale
+                            scaleY = pulseScale
+                        }
+                        .background(MiuixTheme.colorScheme.primary, CircleShape)
+                        .clickable {
+                            if (viewModel.currentPlayingTrack.isBlank()) return@clickable
+                            viewModel.togglePlayPause()
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (viewModel.isPlaying) MiuixIcons.Pause else MiuixIcons.Play,
+                        contentDescription = null,
+                        tint = MiuixTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(32.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = { viewModel.playNext() },
+                    enabled = currentIndex >= 0 && currentIndex < currentList.size - 1
+                ) {
+                    Icon(
+                        imageVector = MiuixIcons.ChevronForward,
+                        contentDescription = "下一首",
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+            }
+        }
+    }
+}
