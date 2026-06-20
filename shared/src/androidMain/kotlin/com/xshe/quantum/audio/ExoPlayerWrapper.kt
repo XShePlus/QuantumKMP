@@ -62,16 +62,11 @@ class ExoPlayerWrapper(
 
     // ── ExoPlayer 构造 ──────────────────────────────────────────────────────
 
-    private val exoPlayer: ExoPlayer = run {
-        val upstream = OkHttpDataSource.Factory(okHttpClient)
-            .setUserAgent("QuantumKMP/1.0")
-        val factory = DefaultDataSource.Factory(context, upstream)
-        val mediaSourceFactory = DefaultMediaSourceFactory(factory)
-        ExoPlayer.Builder(context)
-            .setMediaSourceFactory(mediaSourceFactory)
-            .build()
-            .also { it.addListener(internalListener) }
-    }
+    // 字段顺序至关重要:Kotlin 按声明顺序初始化属性。
+    // 必须在 exoPlayer 之前声明 internalListener,因为 exoPlayer 的
+    // .also { it.addListener(internalListener) } 立即引用它(同一次构造中)。
+    // 之前 internalListener 声明在 exoPlayer 之后,触发 NullPointerException
+    // at androidx.media3.exoplayer.ExoPlayerImpl.addListener。
 
     /**
      * 当前 wrapper 实例的"身份句柄",用于 listener identity check。
@@ -79,8 +74,6 @@ class ExoPlayerWrapper(
      * 回调必须被挡掉,避免污染新 player 状态。
      */
     private val tag: Any = Any()
-
-    // ── MediaPlayer 风格 listener 接口 ─────────────────────────────────────
 
     /**
      * MediaPlayer 风格 prepared 回调:onPrepared 接收 player 实例(模拟 MediaPlayer.OnPreparedListener)。
@@ -103,7 +96,7 @@ class ExoPlayerWrapper(
      */
     var onCompletion: (() -> Unit)? = null
 
-    // ── 内部 listener 路由 ─────────────────────────────────────────────────
+    // ── 内部 listener 路由(必须在 exoPlayer 之前)──────────────────────
 
     private val internalListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -130,6 +123,17 @@ class ExoPlayerWrapper(
             // ExoPlayer 不消费,固定返回 true;调用方拿不到 false。
             onError?.invoke(what, extra)
         }
+    }
+
+    private val exoPlayer: ExoPlayer = run {
+        val upstream = OkHttpDataSource.Factory(okHttpClient)
+            .setUserAgent("QuantumKMP/1.0")
+        val factory = DefaultDataSource.Factory(context, upstream)
+        val mediaSourceFactory = DefaultMediaSourceFactory(factory)
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .build()
+            .also { it.addListener(internalListener) }  // internalListener 必须先初始化
     }
 
     // ── MediaPlayer 风格 API ────────────────────────────────────────────────
