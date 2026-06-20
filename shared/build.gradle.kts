@@ -41,6 +41,16 @@ kotlin {
         androidMain.dependencies {
             implementation(libs.compose.uiToolingPreview)
             implementation(libs.ktor.client.okhttp)
+
+            // Android-only dependencies for MusicService (foreground service)
+            api(libs.androidx.media)
+            api(libs.androidx.work)
+
+            // Media3 ExoPlayer: 替代 MediaPlayer 以共享 OkHttp 池 + 磁盘缓存 + Range 渐进式播放
+            api(libs.androidx.media3.exoplayer)
+            api(libs.androidx.media3.datasource.okhttp)
+            implementation(libs.androidx.media3.datasource)
+            implementation(libs.androidx.media3.common)
         }
         commonMain.dependencies {
             implementation(libs.compose.runtime)
