@@ -72,8 +72,17 @@ class MusicService : Service() {
     var mediaPlayer: ExoPlayerWrapper? = null
         private set
 
-    /** MediaPlayer 专属协程作用域 —— 所有播放操作在此串行 */
-    private val playerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    /**
+     * 播放操作协程作用域 —— 所有 ExoPlayer API 调用都在此串行。
+     *
+     * 历史:旧版用 Dispatchers.IO,因为 [android.media.MediaPlayer] 是线程无关的,
+     * 在 IO 线程 setDataSource/prepareAsync 安全。
+     * Step 2 迁到 ExoPlayer 后:[androidx.media3.exoplayer.ExoPlayer] 强校验
+     * 访问线程(verifyApplicationThread),所有 API 必须主线程调用,否则抛
+     * "Player is accessed on the wrong thread" IllegalStateException。
+     * 改为 Dispatchers.Main(用 .immediate 避免不必要切换)。
+     */
+    private val playerScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
 
     /** 主线程协程作用域，用于通知刷新和服务器回报 */
     private val mainScope = MainScope()
@@ -1469,6 +1478,8 @@ class MusicService : Service() {
         progressSyncJob = ioScope.launch {
             while (isActive) {
                 delay(PROGRESS_SYNC_INTERVAL_MS)
+                // ExoPlayer 的 currentPosition / isPlaying 等读取也要主线程,
+                // 切到 Main 读 + 立刻切回 IO 写网络,两段都很短不阻塞。
                 reportLocalStatusIfMoved()
             }
         }
@@ -1484,15 +1495,21 @@ class MusicService : Service() {
      * 周期性进度上报的实际判定：与 [reportLocalStatus] 共用 cooldown / hasTrack /
      * canReadMediaPlayer 守卫，额外加 2 秒位移阈值避免无变化时仍上报。
      * 暂停期间不上报（pause 状态变化已由手动 togglePlayPause 立即同步）。
+     *
+     * 线程:被 [startProgressSync] 在 ioScope 上调用,但本函数读取 ExoPlayer
+     * 状态(canReadMediaPlayer / safeIsPlaying / safeCurrentPositionMs)需要
+     * 主线程(ExoPlayer 强校验)。用 withContext(Dispatchers.Main) 切换。
      */
-    private fun reportLocalStatusIfMoved() {
+    private suspend fun reportLocalStatusIfMoved() {
         if (!hasJoinedRoom) return
         if (currentPlayingTrack.isBlank()) return
         if (System.currentTimeMillis() - lastManualActionTime < MANUAL_COOLDOWN) return
-        if (!canReadMediaPlayer()) return
-        if (!safeIsPlaying()) return
-        val pos = safeCurrentPositionMs() / 1000
-        if (pos <= 0) return
+        val (isPlaying, pos) = withContext(Dispatchers.Main) {
+            if (!canReadMediaPlayer()) return@withContext false to 0
+            if (!safeIsPlaying()) return@withContext false to 0
+            true to (safeCurrentPositionMs() / 1000)
+        }
+        if (!isPlaying || pos <= 0) return
         if (kotlin.math.abs(pos - lastReportedPositionSec) < 2) return
         try {
             updateMusicStatusToServer(
