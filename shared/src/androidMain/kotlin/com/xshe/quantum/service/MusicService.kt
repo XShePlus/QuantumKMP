@@ -1252,6 +1252,18 @@ class MusicService : Service() {
                 // 否则 cooldown 期间被本机手动操作把 SSE 切歌请求再次覆盖。
                 if (System.currentTimeMillis() - lastManualActionTime < MANUAL_COOLDOWN) return@launch
 
+                // 预 prepare(首播延迟优化 Step 3):
+                // SSE 推送 trackChanged → 立即 setDataSource + prepareAsync,
+                // 不等用户点 ▶。ExoPlayer 在 STATE_READY 时已完成 HTTP Range
+                // 缓冲(配合服务端 _send_with_range,通常下几 MB 即可),
+                // 用户点 ▶ 时只需 mediaPlayer?.start()(已是 STATE_READY,10ms 内开播)。
+                //
+                // 双路径:
+                // 1) sPause=true  → onPrepared: seekTo + 不 start
+                //    玩家停在 sTime 位置,等用户点 ▶ 立即开播
+                // 2) sPause=false → onPrepared: seekTo + start
+                //    跨设备自动跟随(其他客户端 ▶ 立即同步,无需本机手动)
+
                 currentAlbumArt = null
                 currentPlayingTrack = sMusic
                 isPlayingExample = sExampleMode
