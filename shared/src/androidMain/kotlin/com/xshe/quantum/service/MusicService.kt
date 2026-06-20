@@ -251,8 +251,26 @@ class MusicService : Service() {
     @Volatile
     private var sseStopped = false
 
+    /**
+     * 共享 OkHttp 池 —— SSE / 音频 / 封面 走同一连接池,DNS+TCP+TLS 握手状态复用。
+     *
+     * 历史:旧版 MediaPlayer 内部用独立的 MediaHTTPConnection,与项目 OkHttp 池不共享,
+     * 预热 HEAD 请求完全无效。Step 2 迁移到 ExoPlayer + OkHttpDataSource 后,音频字节
+     * 走 sseHttpClient 池,预热改为通过 ExoPlayer 自动的预 prepare 完成(见
+     * applyMusicStatusInternal 的 onPrepared 处理,Step 3)。
+     *
+     * 读超时差异化:
+     * - sseHttpClient(0=infinite)用于长流(SSE + ExoPlayer 音频)
+     * - coverHttpClient(30s)用于短请求(封面 GET,挂死时及时超时)
+     *
+     * 池共享:两个 client 显式共享同一 [okhttp3.Dispatcher] 实例,内部连接池
+     * (ConnectionPool) 跨 client 复用,host 的 TCP+TLS 握手状态保留。
+     */
+    private val sharedDispatcher: okhttp3.Dispatcher by lazy { okhttp3.Dispatcher() }
+
     private val sseHttpClient: okhttp3.OkHttpClient by lazy {
         okhttp3.OkHttpClient.Builder()
+            .dispatcher(sharedDispatcher)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS)
             .build()
@@ -260,6 +278,7 @@ class MusicService : Service() {
 
     private val coverHttpClient: okhttp3.OkHttpClient by lazy {
         okhttp3.OkHttpClient.Builder()
+            .dispatcher(sharedDispatcher)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .build()
@@ -351,7 +370,10 @@ class MusicService : Service() {
                     sseHandler.postDelayed({ startSSE() }, 500L)
                     Log.d("MusicService", "SSE restored: room=$roomName host=$hostName")
                     startProgressSync()
-                    warmupAudioSession()
+                    // 预热由 ExoPlayer 在 applyMusicStatusInternal 中完成
+                    // (Step 3):SSE 推送首个 music_status 时 setDataSource + prepare,
+                    // 音频字节走 sseHttpClient 池与 SSE 共享 DNS+TCP+TLS。
+                    // 旧的 warmupAudioSession HEAD 请求已无必要,见 [[quick-play-optimization]]。
                 }
             }
         }
@@ -774,37 +796,17 @@ class MusicService : Service() {
     fun getRoomName(): String = roomName
 
     // =========================================================================
-    // Audio session 预热
+    // Audio session 预热(已删除)
     // =========================================================================
-
-    /**
-     * 同步 bug 修复：进入房间后立即预热网络层(MediaPlayer 内部 OkHttp 客户端的
-     * DNS+TCP+TLS 握手,以及服务端认证/限流判断),避免第一次真正的 playTrack
-     * 时再 setDataSource 触发 200-500ms 延迟(用户体感"明明是流式传输怎么还
-     * 这么")。预热通过后台 HEAD 请求到 host 的 /api/version 实现——共用 TCP
-     * socket 池,服务端侧能复用鉴权缓存。
-     *
-     * 注：MediaPlayer 内部 OkHttp 客户端与项目自带的 OkHttp 池是分开的(Android
-     * 系统内部组件),但 DNS 解析结果会被系统级 LRU 缓存;TCP 握手在弱网下也是
-     * 大头(200-1000ms),后续真正的 stream 请求不再需要 re-handshake。
-     */
-    private fun warmupAudioSession() {
-        if (hostName.isBlank()) return
-        ioScope.launch {
-            try {
-                val baseUrl = if (hostName.startsWith("http")) hostName else "https://$hostName"
-                val request = okhttp3.Request.Builder()
-                    .url("$baseUrl/api/version")
-                    .head()
-                    .build()
-                // 复用 sseHttpClient 池(DNS+TCP 握手已与 SSE 连接打通)
-                sseHttpClient.newCall(request).execute().use { /* 关闭即可 */ }
-            } catch (e: Exception) {
-                // 预热失败不影响后续 playTrack,降级走原路径
-                Log.d("MusicService", "Audio session warmup ignored: ${e.message}")
-            }
-        }
-    }
+    //
+    // 原 warmupAudioSession() 在 enterRoom 后后台发 HEAD /api/version 复用
+    // sseHttpClient 池,试图预热 MediaPlayer 内部 MediaHTTPConnection 的
+    // DNS+TCP 状态。Step 2 迁移到 ExoPlayer + OkHttpDataSource 后:
+    //   1) ExoPlayer 字节直接走 sseHttpClient.OkHttpDataSource(与 SSE 共享池)
+    //   2) Step 3 applyMusicStatusInternal 在 SSE 推送时立即 setMediaItem + prepare
+    //   3) Step 1 服务端 Range 支持让缓冲在下几 MB 后即可开播
+    // 三者叠加后,首次 playTrack 已是 STATE_READY + 缓冲完成,warmup HEAD
+    // 请求完全冗余。函数已删除,onCreate 调用点改注释说明。
 
     // =========================================================================
     // Binder
