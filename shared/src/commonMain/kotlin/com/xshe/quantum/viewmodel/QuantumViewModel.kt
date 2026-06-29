@@ -1081,6 +1081,7 @@ class QuantumViewModel(
     }
 
     fun playVoiceMessage(voiceId: String) {
+        if (isRecordingVoice) return  // 录音期间不允许播放语音
         if (playingVoiceId == voiceId) {
             stopVoicePlayback(); return
         }
@@ -1115,6 +1116,7 @@ class QuantumViewModel(
         voicePlayer?.stop()
         voicePlayer = null
         playingVoiceId = null
+        coroutineScope.launch { resumeMusicAfterVoice() }
     }
 
     /** 语音播放/录制结束后，重新从服务端同步音乐进度以恢复播放。 */

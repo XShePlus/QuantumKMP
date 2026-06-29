@@ -7,7 +7,7 @@ import java.net.URL
 import javax.sound.sampled.*
 
 class JvmVoicePlayer : VoicePlayer {
-    private var clip: Clip? = null
+    @Volatile private var clip: Clip? = null
     override val isPlaying: Boolean get() = clip?.isRunning == true
 
     override fun play(url: String, onDone: () -> Unit, onError: (String) -> Unit) {

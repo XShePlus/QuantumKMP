@@ -25,8 +25,11 @@ class WasmJsVoicePlayer : VoicePlayer {
         stop()
         val a = AudioConstructor(url)
         audio = a
-        voiceAudioAddEventListener(a, "ended") { audio = null; onDone() }
-        voiceAudioPlay(a) { err -> audio = null; onError(err) }
+        voiceAudioAddEventListener(a, "ended") { if (audio === a) { audio = null; onDone() } }
+        // 'error' 事件处理网络中断/解码失败——play() promise reject 只覆盖立即失败
+        voiceAudioAddEventListener(a, "error") { if (audio === a) { audio = null; onError("playback error") } }
+        // identity guard 防止 stop() 后异步 catch 回调触发误恢复音乐
+        voiceAudioPlay(a) { err -> if (audio === a) { audio = null; onError(err) } }
     }
 
     override fun stop() {

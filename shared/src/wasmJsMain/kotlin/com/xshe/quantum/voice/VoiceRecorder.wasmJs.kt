@@ -50,8 +50,9 @@ private external fun promiseThen(promise: JsAny, cb: (JsAny?) -> Unit)
 class WasmJsVoiceRecorder : VoiceRecorder {
     private var mediaRecorder: JsAny? = null
     private var startMs: Double = 0.0
+    // stopRecording() 在 promise resolve 前被调用时设此标志，promise 回调里立即 stop
+    private var stopRequestedBeforeReady = false
 
-    // Shared state between JS callbacks and Kotlin coroutine
     private var pendingContinuation: ((VoiceRecorderResult?) -> Unit)? = null
     private var pendingBytes: ByteArray? = null
     private var pendingMime: String? = null
@@ -59,7 +60,15 @@ class WasmJsVoiceRecorder : VoiceRecorder {
     private var stopCalled = false
 
     override fun startRecording() {
+        // 每次新录音前重置全部状态
+        stopRequestedBeforeReady = false
+        pendingContinuation = null
+        pendingBytes = null
+        pendingMime = null
+        dataReady = false
+        stopCalled = false
         startMs = jsNow()
+
         val onData: (JsAny, String) -> Unit = { jsArr, mime ->
             val jsKt = jsUint8ArrayToKotlin(jsArr)
             val bytes = ByteArray(jsKt.length) { i -> jsKt[i]!!.toInt().toByte() }
@@ -73,28 +82,53 @@ class WasmJsVoiceRecorder : VoiceRecorder {
             tryResume()
         }
         val promise = startMediaRecorder(onData, onStop)
-        promiseThen(promise) { mr -> mediaRecorder = mr }
+        promiseThen(promise) { mr ->
+            if (mr != null) {
+                if (stopRequestedBeforeReady) {
+                    // stopRecording() 比 promise 先到：立即停止以释放麦克风
+                    stopMediaRecorder(mr)
+                } else {
+                    mediaRecorder = mr
+                }
+            }
+        }
     }
 
     private fun tryResume() {
         if (dataReady && stopCalled) {
-            val bytes = pendingBytes ?: run { pendingContinuation?.invoke(null); return }
+            val bytes = pendingBytes ?: run {
+                val cb = pendingContinuation
+                pendingContinuation = null
+                cb?.invoke(null)
+                return
+            }
             val mime = pendingMime ?: "audio/webm"
             val ext = if (mime.contains("webm")) ".webm" else ".ogg"
             val durationMs = (jsNow() - startMs).toInt()
             val result = VoiceRecorderResult(bytes, "voice$ext", durationMs)
-            pendingContinuation?.invoke(result)
+            val cb = pendingContinuation
             pendingContinuation = null
+            cb?.invoke(result)
         }
     }
 
     override suspend fun stopRecording(): VoiceRecorderResult? {
-        val mr = mediaRecorder ?: return null
+        val mr = mediaRecorder
+        if (mr == null) {
+            // Promise 还未 resolve：标记后返回 null，promise 回调中会自动停止释放麦克风
+            stopRequestedBeforeReady = true
+            return null
+        }
         dataReady = false
         stopCalled = false
         pendingBytes = null
+        pendingMime = null
         return suspendCancellableCoroutine { cont ->
-            pendingContinuation = { result -> cont.resume(result) }
+            pendingContinuation = { result ->
+                if (cont.isActive) cont.resume(result)
+            }
+            // scope 取消时清掉 continuation，避免已取消的 cont 被 JS 回调二次 resume
+            cont.invokeOnCancellation { pendingContinuation = null }
             stopMediaRecorder(mr)
             mediaRecorder = null
         }
@@ -103,6 +137,10 @@ class WasmJsVoiceRecorder : VoiceRecorder {
     override fun release() {
         mediaRecorder?.let { stopMediaRecorder(it) }
         mediaRecorder = null
+        // 唤醒可能挂起的 stopRecording() 协程，防止永久泄漏
+        val cb = pendingContinuation
+        pendingContinuation = null
+        cb?.invoke(null)
     }
 }
 

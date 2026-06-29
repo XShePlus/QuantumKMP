@@ -3,9 +3,7 @@ package com.xshe.quantum.voice
 import android.media.MediaRecorder
 import android.os.Build
 import com.xshe.quantum.ApplicationContextHolder
-import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
-import kotlin.coroutines.resume
 
 class AndroidVoiceRecorder : VoiceRecorder {
     private var recorder: MediaRecorder? = null
@@ -38,8 +36,14 @@ class AndroidVoiceRecorder : VoiceRecorder {
             mr.stop()
             mr.release()
             recorder = null
-            VoiceRecorderResult(file.readBytes(), file.name, durationMs)
+            val bytes = file.readBytes()
+            file.delete()  // 用完即删，防止 cacheDir 无限累积
+            VoiceRecorderResult(bytes, file.name, durationMs)
         } catch (e: Exception) {
+            // stop() 异常时仍须 release，且删掉不完整文件
+            try { mr.release() } catch (_: Exception) {}
+            recorder = null
+            file.delete()
             null
         }
     }
@@ -47,6 +51,8 @@ class AndroidVoiceRecorder : VoiceRecorder {
     override fun release() {
         try { recorder?.release() } catch (_: Exception) {}
         recorder = null
+        outputFile?.delete()
+        outputFile = null
     }
 }
 

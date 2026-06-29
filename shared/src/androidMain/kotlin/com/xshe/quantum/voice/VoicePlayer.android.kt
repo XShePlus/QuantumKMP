@@ -1,7 +1,6 @@
 package com.xshe.quantum.voice
 
 import android.media.MediaPlayer
-import com.xshe.quantum.ApplicationContextHolder
 
 class AndroidVoicePlayer : VoicePlayer {
     private var player: MediaPlayer? = null
@@ -13,21 +12,28 @@ class AndroidVoicePlayer : VoicePlayer {
         stop()
         val mp = MediaPlayer()
         player = mp
-        mp.setOnCompletionListener { _isPlaying = false; onDone() }
-        mp.setOnErrorListener { _, what, extra -> _isPlaying = false; onError("error what=$what extra=$extra"); true }
+        // identity check 防止 stop() 后释放的旧 player 回调污染新状态
+        mp.setOnCompletionListener { completed -> if (completed === mp) { _isPlaying = false; onDone() } }
+        mp.setOnErrorListener { failed, what, extra ->
+            if (failed === mp) { _isPlaying = false; onError("error what=$what extra=$extra") }
+            true
+        }
         try {
             mp.setDataSource(url)
             mp.setOnPreparedListener { it.start(); _isPlaying = true }
             mp.prepareAsync()
         } catch (e: Exception) {
+            player = null
             onError(e.message ?: "prepare failed")
         }
     }
 
     override fun stop() {
-        try { player?.run { if (isPlaying) stop(); reset(); release() } } catch (_: Exception) {}
+        val mp = player
         player = null
         _isPlaying = false
+        // reset()+release() 在任意非 End 状态均安全，避免用 isPlaying() 触发 ISE
+        try { mp?.reset(); mp?.release() } catch (_: Exception) {}
     }
 
     override fun release() = stop()
