@@ -159,3 +159,22 @@ data class CheckIsInRequest(
     val room_name: String,
     val user_name: String
 )
+
+@Serializable
+data class UploadVoiceResponse(
+    val voice_id: String,
+    val duration_ms: Int
+)
+
+/** 解析消息内容中的语音消息。格式：[voice:<voice_id>:<duration_ms>] */
+data class VoiceMessageInfo(val voiceId: String, val durationMs: Int)
+
+fun parseVoiceMessage(content: String): VoiceMessageInfo? {
+    if (!content.startsWith("[voice:") || !content.endsWith("]")) return null
+    val inner = content.removePrefix("[voice:").removeSuffix("]")
+    val lastColon = inner.lastIndexOf(':')
+    if (lastColon < 0) return null
+    val voiceId = inner.substring(0, lastColon)
+    val durationMs = inner.substring(lastColon + 1).toIntOrNull() ?: return null
+    return VoiceMessageInfo(voiceId, durationMs)
+}

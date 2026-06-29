@@ -187,6 +187,34 @@ object QuantumApi {
         return "$url/api/cover/$encodedRoom/$encodedFile"
     }
 
+    suspend fun uploadVoice(
+        url: String, roomName: String, audioBytes: ByteArray, fileName: String, durationMs: Int
+    ): Result<UploadVoiceResponse> = runCatching {
+        val response = QuantumHttpClient.uploadClient.post("${formatUrl(url)}/api/upload_voice") {
+            contentType(ContentType.MultiPart.FormData)
+            setBody(MultiPartFormDataContent(formData {
+                append("room_name", roomName)
+                append("duration_ms", durationMs.toString())
+                append("file", audioBytes, Headers.build {
+                    append(HttpHeaders.ContentDisposition, "filename=\"$fileName\"")
+                    append(HttpHeaders.ContentType, when {
+                        fileName.endsWith(".m4a") -> "audio/m4a"
+                        fileName.endsWith(".wav") -> "audio/wav"
+                        else -> "audio/webm"
+                    })
+                })
+            }))
+        }
+        response.body<UploadVoiceResponse>()
+    }
+
+    fun getVoiceUrl(hostName: String, roomName: String, voiceId: String): String {
+        val url = formatUrl(hostName)
+        val encodedRoom = roomName.encodeUrlPathSegment()
+        val encodedId = voiceId.encodeUrlPathSegment()
+        return "$url/api/voice/$encodedRoom/$encodedId"
+    }
+
     suspend fun uploadMusic(
         url: String, roomName: String, fileName: String, fileBytes: ByteArray,
         onProgress: ((Float) -> Unit)? = null

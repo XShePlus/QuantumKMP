@@ -13,6 +13,10 @@ import com.xshe.quantum.audio.createAudioPlayer
 import com.xshe.quantum.filepicker.FilePicker
 import com.xshe.quantum.filepicker.PickedFile
 import com.xshe.quantum.filepicker.createFilePicker
+import com.xshe.quantum.voice.VoicePlayer
+import com.xshe.quantum.voice.VoiceRecorder
+import com.xshe.quantum.voice.createVoicePlayer
+import com.xshe.quantum.voice.createVoiceRecorder
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.xshe.quantum.model.*
@@ -53,6 +57,14 @@ class QuantumViewModel(
     val messageList = mutableStateListOf<String>()
     var isSendingMessage by mutableStateOf(false)
         private set
+
+    // --- Voice state ---
+    var isRecordingVoice by mutableStateOf(false)
+        private set
+    var playingVoiceId by mutableStateOf<String?>(null)
+        private set
+    private var voiceRecorder: VoiceRecorder? = null
+    private var voicePlayer: VoicePlayer? = null
 
     // --- Music state ---
     var isPlaying by mutableStateOf(false)
@@ -443,6 +455,8 @@ class QuantumViewModel(
         isPlaying = false
         currentPlayingTrack = ""
         resetMusicStatusSyncGuards()
+        stopVoicePlayback()
+        cancelVoiceRecording()
 
         // 同步空 roomInfo 到 MusicService，触发其取消 SSE + 清 hasJoinedRoom。
         // Web 端还必须卸载旧 audio src，否则退房后浏览器可能从 0 秒恢复旧曲目。
@@ -1019,6 +1033,95 @@ class QuantumViewModel(
                 }
             )
         }
+    }
+
+    // --- Voice ---
+
+    fun startVoiceRecording() {
+        if (!isInRoom || isRecordingVoice) return
+        // 录音期间暂停背景音乐
+        if (audioPlayer?.isPlaying == true) audioPlayer?.pause()
+        val rec = createVoiceRecorder()
+        voiceRecorder = rec
+        rec.startRecording()
+        isRecordingVoice = true
+    }
+
+    fun stopAndSendVoice() {
+        if (!isRecordingVoice) return
+        isRecordingVoice = false
+        val rec = voiceRecorder ?: return
+        voiceRecorder = null
+        coroutineScope.launch {
+            val result = rec.stopRecording()
+            rec.release()
+            // 录音结束后恢复音乐同步
+            resumeMusicAfterVoice()
+            if (result == null) { _toastMessages.emit("录音失败"); return@launch }
+            val uploadResult = QuantumApi.uploadVoice(savedHost, roomName, result.bytes, result.fileName, result.durationMs)
+            uploadResult.fold(
+                onSuccess = { resp ->
+                    sendMessage("[voice:${resp.voice_id}:${resp.duration_ms}]")
+                },
+                onFailure = { e -> _toastMessages.emit("语音发送失败: ${e.message}") }
+            )
+        }
+    }
+
+    fun cancelVoiceRecording() {
+        if (!isRecordingVoice) return
+        isRecordingVoice = false
+        val rec = voiceRecorder ?: return
+        voiceRecorder = null
+        coroutineScope.launch {
+            rec.stopRecording()
+            rec.release()
+            resumeMusicAfterVoice()
+        }
+    }
+
+    fun playVoiceMessage(voiceId: String) {
+        if (playingVoiceId == voiceId) {
+            stopVoicePlayback(); return
+        }
+        stopVoicePlayback()
+        // 播放语音期间暂停背景音乐
+        val wasPlaying = audioPlayer?.isPlaying == true
+        if (wasPlaying) audioPlayer?.pause()
+        playingVoiceId = voiceId
+        val url = QuantumApi.getVoiceUrl(savedHost, roomName, voiceId)
+        val vp = createVoicePlayer()
+        voicePlayer = vp
+        vp.play(
+            url = url,
+            onDone = {
+                coroutineScope.launch {
+                    playingVoiceId = null
+                    voicePlayer = null
+                    resumeMusicAfterVoice()
+                }
+            },
+            onError = {
+                coroutineScope.launch {
+                    playingVoiceId = null
+                    voicePlayer = null
+                    resumeMusicAfterVoice()
+                }
+            }
+        )
+    }
+
+    fun stopVoicePlayback() {
+        voicePlayer?.stop()
+        voicePlayer = null
+        playingVoiceId = null
+    }
+
+    /** 语音播放/录制结束后，重新从服务端同步音乐进度以恢复播放。 */
+    private suspend fun resumeMusicAfterVoice() {
+        if (!isInRoom || savedHost.isBlank() || roomName.isBlank()) return
+        val statusResult = QuantumApi.getMusicStatus(savedHost, roomName, userName)
+        statusResult.onSuccess { status -> applyMusicStatus(status) }
     }
 
     // --- Polling ---

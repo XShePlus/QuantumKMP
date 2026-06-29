@@ -38,6 +38,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.xshe.quantum.api.SseConnectionState
 import com.xshe.quantum.api.currentTimeMillis
 import com.xshe.quantum.model.formatTime
+import com.xshe.quantum.model.parseVoiceMessage
 import com.xshe.quantum.viewmodel.QuantumViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -69,10 +70,13 @@ fun ChatMessageBubble(
     maxBubbleWidth: Dp = 320.dp,
     bubblePadding: Dp = 10.dp,
     onMentionUser: ((String) -> Unit)? = null,
+    onPlayVoice: ((String) -> Unit)? = null,
+    playingVoiceId: String? = null,
 ) {
     val isMe = msg.startsWith("$currentUserName:")
     val sender = msg.substringBefore(":", "未知用户")
-    val displayMsg = if (msg.contains(":")) msg.substringAfter(":") else msg
+    val content = if (msg.contains(":")) msg.substringAfter(":") else msg
+    val voiceInfo = remember(content) { parseVoiceMessage(content) }
 
     // 入场动画：与 Android 端一致（弹性缩放 + 横向滑入）
     val animatedProgress = remember { Animatable(0f) }
@@ -112,7 +116,6 @@ fun ChatMessageBubble(
             },
         horizontalArrangement = if (isMe) Arrangement.End else Arrangement.Start
     ) {
-        // 桌面 hover：他人消息加一圈主色描边作为"聚焦"提示；移动端 hover 永远 false，无副作用
         val borderColor = if (!isMe && isHovered)
             MiuixTheme.colorScheme.primary.copy(alpha = 0.4f)
         else Color.Transparent
@@ -139,13 +142,96 @@ fun ChatMessageBubble(
                     )
                     Spacer(Modifier.height(3.dp))
                 }
-                Text(
-                    text = displayMsg,
-                    color = contentColor,
-                    style = MiuixTheme.textStyles.body2
+                if (voiceInfo != null) {
+                    VoiceMessageBubble(
+                        voiceId = voiceInfo.voiceId,
+                        durationMs = voiceInfo.durationMs,
+                        isPlaying = playingVoiceId == voiceInfo.voiceId,
+                        contentColor = contentColor,
+                        onPlay = { onPlayVoice?.invoke(voiceInfo.voiceId) }
+                    )
+                } else {
+                    Text(
+                        text = content,
+                        color = contentColor,
+                        style = MiuixTheme.textStyles.body2
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// VoiceMessageBubble
+//  - 宽度按语音时长比例缩放（80dp ~ 240dp，对应 0 ~ 30s）
+//  - 点击播放/停止，播放时图标变更并有脉动动画
+// ─────────────────────────────────────────────
+
+@Composable
+private fun VoiceMessageBubble(
+    voiceId: String,
+    durationMs: Int,
+    isPlaying: Boolean,
+    contentColor: Color,
+    onPlay: () -> Unit
+) {
+    val durationSec = durationMs / 1000f
+    // 80dp + 最多 160dp，按 0~30s 线性插值
+    val barWidth = (80 + (durationSec / 30f).coerceIn(0f, 1f) * 160).dp
+    val durationLabel = when {
+        durationMs < 1000 -> "<1\""
+        else -> "${(durationMs / 1000)}″"
+    }
+
+    val pulseAnim = remember { Animatable(1f) }
+    LaunchedEffect(isPlaying) {
+        if (isPlaying) {
+            pulseAnim.animateTo(1f)
+            while (true) {
+                pulseAnim.animateTo(0.85f, spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessLow))
+                pulseAnim.animateTo(1f, spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessLow))
+            }
+        } else {
+            pulseAnim.animateTo(1f)
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .width(barWidth)
+            .clickable(onClick = onPlay)
+            .graphicsLayer { scaleX = pulseAnim.value; scaleY = pulseAnim.value },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Icon(
+            imageVector = if (isPlaying) MiuixIcons.Pause else MiuixIcons.Play,
+            contentDescription = if (isPlaying) "停止" else "播放",
+            tint = contentColor,
+            modifier = Modifier.size(20.dp)
+        )
+        // 波形示意线段（3条高度不同的竖线）
+        Row(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val heights = listOf(8, 14, 10, 18, 12, 16, 8)
+            heights.forEach { h ->
+                Box(
+                    Modifier
+                        .width(2.dp)
+                        .height(h.dp)
+                        .background(contentColor.copy(alpha = if (isPlaying) 0.9f else 0.55f), RoundedCornerShape(1.dp))
                 )
             }
         }
+        Text(
+            text = durationLabel,
+            color = contentColor.copy(alpha = 0.75f),
+            style = MiuixTheme.textStyles.body2.copy(fontSize = 11.sp)
+        )
     }
 }
 
@@ -623,11 +709,12 @@ private fun DesktopChatPanel(
                     maxBubbleWidth = 320.dp,
                     bubblePadding = 10.dp,
                     onMentionUser = { mentioned ->
-                        // 桌面：点击用户名 → 在输入框插入 "@用户名 "
                         val cur = inputMessage
                         val mention = "@$mentioned "
                         inputMessage = if (cur.isBlank()) mention else "$cur $mention"
                     },
+                    onPlayVoice = { viewModel.playVoiceMessage(it) },
+                    playingVoiceId = viewModel.playingVoiceId,
                 )
             }
         }
@@ -645,6 +732,9 @@ private fun DesktopChatPanel(
                 modifier = Modifier.weight(1f)
             )
             Spacer(Modifier.width(8.dp))
+            // 麦克风按钮
+            VoiceRecordButton(viewModel)
+            Spacer(Modifier.width(6.dp))
             IconButton(
                 onClick = {
                     if (inputMessage.isNotBlank()) {
@@ -1470,6 +1560,42 @@ fun RoomPasswordDialog(
 }
 
 // ─────────────────────────────────────────────
+// VoiceRecordButton — 点击开始/停止录音，录音中显示红色脉动
+// ─────────────────────────────────────────────
+
+@Composable
+private fun VoiceRecordButton(viewModel: QuantumViewModel) {
+    val isRecording = viewModel.isRecordingVoice
+    val bgColor = if (isRecording) Color(0xFFE53935) else MiuixTheme.colorScheme.surfaceVariant
+    val iconTint = if (isRecording) Color.White else MiuixTheme.colorScheme.onSurfaceContainer
+
+    val pulseScale = remember { Animatable(1f) }
+    LaunchedEffect(isRecording) {
+        if (isRecording) {
+            while (true) {
+                pulseScale.animateTo(1.2f, spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessLow))
+                pulseScale.animateTo(1f, spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessLow))
+            }
+        } else {
+            pulseScale.snapTo(1f)
+        }
+    }
+
+    IconButton(
+        onClick = { if (isRecording) viewModel.stopAndSendVoice() else viewModel.startVoiceRecording() },
+        modifier = Modifier
+            .graphicsLayer { scaleX = pulseScale.value; scaleY = pulseScale.value }
+            .background(bgColor, CircleShape)
+    ) {
+        Icon(
+            imageVector = if (isRecording) MiuixIcons.Pause else MiuixIcons.Mic,
+            contentDescription = if (isRecording) "停止录音" else "录音",
+            tint = iconTint
+        )
+    }
+}
+
+// ─────────────────────────────────────────────
 // ChatView (mobile)
 // ─────────────────────────────────────────────
 
@@ -1502,6 +1628,8 @@ fun ChatView(viewModel: QuantumViewModel) {
                     currentUserName = userName,
                     maxBubbleWidth = 280.dp,
                     bubblePadding = 12.dp,
+                    onPlayVoice = { viewModel.playVoiceMessage(it) },
+                    playingVoiceId = viewModel.playingVoiceId,
                 )
             }
         }
@@ -1518,7 +1646,8 @@ fun ChatView(viewModel: QuantumViewModel) {
                 modifier = Modifier.weight(1f)
             )
             Spacer(Modifier.width(8.dp))
-
+            VoiceRecordButton(viewModel)
+            Spacer(Modifier.width(6.dp))
             var isSendPressed by remember { mutableStateOf(false) }
             val sendScaleF by animateFloatAsState(
                 targetValue = if (isSendPressed) 0.85f else 1f,
