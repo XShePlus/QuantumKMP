@@ -113,24 +113,20 @@ class WasmJsVoiceRecorder : VoiceRecorder {
     }
 
     override suspend fun stopRecording(): VoiceRecorderResult? {
-        val mr = mediaRecorder
-        if (mr == null) {
-            // Promise 还未 resolve：标记后返回 null，promise 回调中会自动停止释放麦克风
-            stopRequestedBeforeReady = true
-            return null
-        }
-        dataReady = false
-        stopCalled = false
-        pendingBytes = null
-        pendingMime = null
+        val mr = mediaRecorder ?: run { stopRequestedBeforeReady = true; return null }
         return suspendCancellableCoroutine { cont ->
-            pendingContinuation = { result ->
-                if (cont.isActive) cont.resume(result)
-            }
-            // scope 取消时清掉 continuation，避免已取消的 cont 被 JS 回调二次 resume
+            pendingContinuation = { result -> if (cont.isActive) cont.resume(result) }
             cont.invokeOnCancellation { pendingContinuation = null }
-            stopMediaRecorder(mr)
-            mediaRecorder = null
+            if (dataReady && stopCalled) {
+                // 录音机已被外部中断（OS 抢占麦克风等），回调早于 stopRecording() 触发——
+                // 直接用已有数据恢复，不再重置 flags，不再 stop（MediaRecorder 已停）
+                mediaRecorder = null
+                tryResume()
+            } else {
+                dataReady = false; stopCalled = false; pendingBytes = null; pendingMime = null
+                stopMediaRecorder(mr)
+                mediaRecorder = null
+            }
         }
     }
 

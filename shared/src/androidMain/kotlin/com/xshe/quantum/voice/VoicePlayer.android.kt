@@ -24,6 +24,7 @@ class AndroidVoicePlayer : VoicePlayer {
             mp.prepareAsync()
         } catch (e: Exception) {
             player = null
+            try { mp.release() } catch (_: Exception) {}
             onError(e.message ?: "prepare failed")
         }
     }
