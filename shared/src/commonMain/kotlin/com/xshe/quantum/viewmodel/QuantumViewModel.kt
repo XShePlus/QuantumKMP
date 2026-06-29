@@ -131,6 +131,15 @@ class QuantumViewModel(
     private val applyMusicStatusThrottleMs: Long
         get() = if (audioPlayer?.handlesMusicSyncNatively == true) 0L else 200L
 
+    private var lastAcceptedMusicStatusUpdateTime = 0L
+    private var lastNonZeroMusicStatusTrack = ""
+    private var lastNonZeroMusicStatusIsExample = false
+    private var lastNonZeroMusicStatusTimeSec = 0
+    private var lastNonZeroMusicStatusWallTime = 0L
+    private var lastRemoteMusicStatusTrack = ""
+    private var lastRemoteMusicStatusIsExample = false
+    private var lastRemoteMusicStatusTimeSec = 0
+
     // --- Upload progress ---
     var uploadProgress by mutableStateOf(0f)
         private set
@@ -146,6 +155,7 @@ class QuantumViewModel(
         private const val KEY_EXAMPLE_MUSIC_CACHE = "example_music_cache"
         private const val CACHE_EXPIRY_MS = 24 * 60 * 60 * 1000L // 24 hours
         private const val OFFICIAL_HOST = "quantum.xshenas.icu:61320"
+        private const val SUSPECT_ZERO_STATUS_WINDOW_MS = 5_000L
     }
 
     enum class OfficialServerStatus {
@@ -359,13 +369,23 @@ class QuantumViewModel(
 
     // --- Room management ---
 
-    fun createRoom(roomName: String, maxNumber: Int, cancelTime: Int, password: String) {
-        if (roomName.isBlank() || savedHost.isBlank()) {
+    fun roomNameExists(roomName: String): Boolean {
+        val cleanRoomName = roomName.trim()
+        return cleanRoomName.isNotBlank() && roomList.any { it.itemHost.trim() == cleanRoomName }
+    }
+
+    fun createRoom(roomName: String, maxNumber: Int, cancelTime: Int, password: String): Boolean {
+        val cleanRoomName = roomName.trim()
+        if (cleanRoomName.isBlank() || savedHost.isBlank()) {
             coroutineScope.launch { _toastMessages.emit("信息不能为空") }
-            return
+            return false
+        }
+        if (roomNameExists(cleanRoomName)) {
+            coroutineScope.launch { _toastMessages.emit("已存在同名房间") }
+            return false
         }
         coroutineScope.launch {
-            val result = QuantumApi.createRoom(savedHost, roomName, maxNumber, cancelTime, password)
+            val result = QuantumApi.createRoom(savedHost, cleanRoomName, maxNumber, cancelTime, password)
             result.fold(
                 onSuccess = {
                     _toastMessages.emit("创建成功")
@@ -376,6 +396,7 @@ class QuantumViewModel(
                 }
             )
         }
+        return true
     }
 
     fun enterRoom(roomName: String, password: String) {
@@ -386,10 +407,12 @@ class QuantumViewModel(
                 onSuccess = {
                     this@QuantumViewModel.roomName = roomName
                     isCanSelected = false
+                    resetMusicStatusSyncGuards()
                     settings.putString("room_password_$roomName", password)
                     selectedTab = 2
                     refreshRooms()
                     // 先同步房间信息到 MusicService，确保 playTrackInternal 能构建正确 URL
+                    audioPlayer?.setPlaybackEnabled(true)
                     audioPlayer?.syncRoom(savedHost, roomName, userName)
                     startSse()
                     startRoomPolling()
@@ -407,28 +430,32 @@ class QuantumViewModel(
 
     fun exitRoom() {
         if (savedHost.isBlank() || roomName.isBlank()) return
+        val exitingHost = savedHost
+        val exitingRoom = roomName
+        val exitingUser = userName
+
+        roomName = ""
+        isCanSelected = true
+        selectedTab = 0
+        messageList.clear()
+        stopPolling()
+        stopSse()
+        isPlaying = false
+        currentPlayingTrack = ""
+        resetMusicStatusSyncGuards()
+
+        // 同步空 roomInfo 到 MusicService，触发其取消 SSE + 清 hasJoinedRoom。
+        // Web 端还必须卸载旧 audio src，否则退房后浏览器可能从 0 秒恢复旧曲目。
+        audioPlayer?.setPlaybackEnabled(false)
+        audioPlayer?.syncRoom(exitingHost, "", "")
+        audioPlayer?.stopAndClear()
+
         coroutineScope.launch {
-            val result = QuantumApi.exitRoom(savedHost, roomName, userName)
-            result.fold(
-                onSuccess = {
-                    // 同步空 roomInfo 到 MusicService，触发其取消 SSE + 清 hasJoinedRoom
-                    // 否则旧房间的 music_status 推送仍会驱动本机播放
-                    audioPlayer?.syncRoom(savedHost, "", "")
-                    audioPlayer?.stop()
-                    isPlaying = false
-                    currentPlayingTrack = ""
-                    roomName = ""
-                    isCanSelected = true
-                    selectedTab = 0
-                    messageList.clear()
-                    stopSse()
-                    stopPolling()
-                    refreshRooms()
-                },
-                onFailure = {
-                    _toastMessages.emit("退出失败")
-                }
-            )
+            val result = QuantumApi.exitRoom(exitingHost, exitingRoom, exitingUser)
+            result.onFailure {
+                _toastMessages.emit("退出请求失败，已停止本地播放")
+            }
+            refreshRooms()
         }
     }
 
@@ -518,10 +545,16 @@ class QuantumViewModel(
         val trackName = status.current_music
         val isPaused = status.is_music_pause
         val serverTime = status.current_music_time
+        val incomingUpdateTime = status.update_time
 
         if (trackName.isBlank()) return
+        if (incomingUpdateTime > 0 &&
+            lastAcceptedMusicStatusUpdateTime > 0 &&
+            incomingUpdateTime < lastAcceptedMusicStatusUpdateTime
+        ) {
+            return
+        }
 
-        isExampleMode = status.is_playing_example
         // 同步 bug 修复：与 Android MusicService.applyMusicStatusInternal 对齐。
         // 原版只看 trackName,isExampleMode 翻转但曲目名相同时被当作"同曲目"——
         // 但 example mode 与 room mode 的 URL 完全不同
@@ -529,15 +562,26 @@ class QuantumViewModel(
         // Android 端 sMusic != currentPlayingTrack || sExampleMode != isPlayingExample
         // 是显式把 mode 翻转也算 trackChanged,Web 端补齐。
         val trackChanged = trackName != currentPlayingTrack || isExampleMode != status.is_playing_example
+        val now = currentTimeMillis()
+        val previousAcceptedUpdateTime = lastAcceptedMusicStatusUpdateTime
+        val ignoreSuspectZero = shouldIgnoreSuspectZeroMusicStatus(
+            status = status,
+            trackChanged = trackChanged,
+            player = player,
+            now = now,
+            previousAcceptedUpdateTime = previousAcceptedUpdateTime
+        )
+        rememberSeenMusicStatus(status, now)
+        if (ignoreSuspectZero) return
+        rememberAcceptedRemoteMusicStatus(status)
 
         // Android: MusicService 原生管理播放同步，ViewModel 只更新 UI
         if (player.handlesMusicSyncNatively) {
             currentPlayingTrack = trackName
+            isExampleMode = status.is_playing_example
             isPlaying = !isPaused
             return
         }
-
-        val now = currentTimeMillis()
 
         // 同步 bug 修复：原逻辑在所有守卫前先 `currentPlayingTrack = trackName`。
         // 若切歌事件被手动冷却挡住（lastManualActionTime 刚被本机 playTrack/pause 刷新）,
@@ -571,6 +615,7 @@ class QuantumViewModel(
 
         // 通过所有守卫,正式更新 currentPlayingTrack
         currentPlayingTrack = trackName
+        isExampleMode = status.is_playing_example
 
         // Web/iOS/Desktop: ViewModel 的 SSE 是唯一的同步通道，控制本地播放器
         val url = if (status.is_playing_example)
@@ -630,6 +675,60 @@ class QuantumViewModel(
         isPlaying = !isPaused
     }
 
+    private fun rememberSeenMusicStatus(status: MusicStatus, now: Long) {
+        if (status.update_time > 0) {
+            lastAcceptedMusicStatusUpdateTime = maxOf(lastAcceptedMusicStatusUpdateTime, status.update_time)
+        }
+        if (status.current_music_time > 0) {
+            lastNonZeroMusicStatusTrack = status.current_music
+            lastNonZeroMusicStatusIsExample = status.is_playing_example
+            lastNonZeroMusicStatusTimeSec = status.current_music_time
+            lastNonZeroMusicStatusWallTime = now
+        }
+    }
+
+    private fun rememberAcceptedRemoteMusicStatus(status: MusicStatus) {
+        lastRemoteMusicStatusTrack = status.current_music
+        lastRemoteMusicStatusIsExample = status.is_playing_example
+        lastRemoteMusicStatusTimeSec = status.current_music_time
+    }
+
+    private fun shouldIgnoreSuspectZeroMusicStatus(
+        status: MusicStatus,
+        trackChanged: Boolean,
+        player: AudioPlayer,
+        now: Long,
+        previousAcceptedUpdateTime: Long
+    ): Boolean {
+        if (trackChanged || status.is_music_pause || status.current_music_time != 0) return false
+        if (lastNonZeroMusicStatusTrack != status.current_music ||
+            lastNonZeroMusicStatusIsExample != status.is_playing_example
+        ) {
+            return false
+        }
+        if (lastNonZeroMusicStatusTimeSec <= 3) return false
+        if (now - lastNonZeroMusicStatusWallTime > SUSPECT_ZERO_STATUS_WINDOW_MS) return false
+        if (player.currentPosition / 1000 <= 3) return false
+
+        val updateDelta = if (status.update_time > 0 && previousAcceptedUpdateTime > 0) {
+            status.update_time - previousAcceptedUpdateTime
+        } else {
+            0L
+        }
+        return status.update_time == 0L || updateDelta in 0L..1_500L
+    }
+
+    private fun resetMusicStatusSyncGuards() {
+        lastAcceptedMusicStatusUpdateTime = 0L
+        lastNonZeroMusicStatusTrack = ""
+        lastNonZeroMusicStatusIsExample = false
+        lastNonZeroMusicStatusTimeSec = 0
+        lastNonZeroMusicStatusWallTime = 0L
+        lastRemoteMusicStatusTrack = ""
+        lastRemoteMusicStatusIsExample = false
+        lastRemoteMusicStatusTimeSec = 0
+    }
+
     private fun notifyServerMusicStatus(isPause: Boolean, time: Int, musicName: String = currentPlayingTrack, isExample: Boolean = isExampleMode) {
         coroutineScope.launch {
             QuantumApi.updateMusicStatus(savedHost, roomName, userName, isPause, time, musicName, isExample)
@@ -638,6 +737,7 @@ class QuantumViewModel(
     }
 
     fun playTrack(fileName: String, isExample: Boolean) {
+        if (!isInRoom) return
         if (fileName.isBlank()) return
         lastManualActionTime = currentTimeMillis()
         currentPlayingTrack = fileName
@@ -656,6 +756,7 @@ class QuantumViewModel(
     }
 
     fun togglePlayPause(): Boolean {
+        if (!isInRoom) return false
         val player = audioPlayer ?: return isPlaying
         lastManualActionTime = currentTimeMillis()
         // 用户主动点播放/暂停:消费手势
@@ -692,6 +793,7 @@ class QuantumViewModel(
      * 内部消费手势 + 调 audioPlayer.play() 让 canplay 监听器里的 .play() 真正响。
      */
     fun requestRemotePlayback() {
+        if (!isInRoom) return
         val player = audioPlayer ?: return
         if (currentPlayingTrack.isBlank()) return
         if (savedHost.isBlank() || roomName.isBlank()) return
@@ -702,11 +804,23 @@ class QuantumViewModel(
         // 主动 play 而不是依赖 JsAudioPlayer 内部 pending——避免 SSE 把 isPlaying=true
         // 但 markUserGestureConsumed 之前的 pendingPlayUrl.play() 时机不可控。
         player.play(url)
+        val remoteTime = resumeTimeFromLastRemoteStatus()
+        if (remoteTime > 0) {
+            player.seekTo(remoteTime * 1000)
+        }
         isPlaying = true
-        notifyServerMusicStatus(false, 0, currentPlayingTrack, isExampleMode)
+        // 这里只是解锁浏览器 autoplay 限制并恢复本机播放，不是新的房间播放指令。
+        // 立即上报 0 秒会把服务端进度拉回开头；播放中进度由 5s progressSyncJob 上报。
+    }
+
+    private fun resumeTimeFromLastRemoteStatus(): Int {
+        if (lastRemoteMusicStatusTrack != currentPlayingTrack) return 0
+        if (lastRemoteMusicStatusIsExample != isExampleMode) return 0
+        return lastRemoteMusicStatusTimeSec.coerceAtLeast(0)
     }
 
     fun seekTo(positionMs: Int) {
+        if (!isInRoom) return
         lastManualActionTime = currentTimeMillis()
         audioPlayer?.seekTo(positionMs)
         notifyServerMusicStatus(!isPlaying, positionMs / 1000)
@@ -733,24 +847,30 @@ class QuantumViewModel(
     }
 
     fun playPrevious() {
+        if (!isInRoom) return
         val list = currentDisplayList()
         val idx = list.indexOf(currentPlayingTrack)
         if (idx > 0) playTrack(list[idx - 1], isExampleMode)
     }
 
     fun playNext() {
+        if (!isInRoom) return
         val list = currentDisplayList()
         val idx = list.indexOf(currentPlayingTrack)
         if (idx >= 0 && idx < list.size - 1) playTrack(list[idx + 1], isExampleMode)
     }
 
     private fun onTrackCompleted() {
+        if (!isInRoom) return
+        lastManualActionTime = currentTimeMillis()
+        isPlaying = false
+        audioPlayer?.stop()
+
         val list = currentDisplayList()
         val idx = list.indexOf(currentPlayingTrack)
         if (idx >= 0 && idx < list.size - 1) {
             playTrack(list[idx + 1], isExampleMode)
         } else {
-            isPlaying = false
             notifyServerMusicStatus(true, 0)
         }
     }

@@ -1,4 +1,6 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.io.FileInputStream
+import java.util.Properties
 
 plugins {
     alias(libs.plugins.androidApplication)
@@ -17,9 +19,9 @@ dependencies {
 
     // AndroidX
     implementation("androidx.core:core-ktx:1.10.1")
+    implementation("androidx.core:core-splashscreen:1.0.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.6.1")
-    implementation("androidx.media:media:1.7.0")
-    implementation("androidx.work:work-runtime-ktx:2.11.1")
+    // androidx.media + androidx.work come from shared module's androidMain via api()
 
     // Compose
     implementation(libs.androidx.activity.compose)
@@ -42,12 +44,31 @@ android {
     namespace = "com.xshe.quantum"
     compileSdk = libs.versions.android.compileSdk.get().toInt()
 
+    val localProperties = Properties().apply {
+        val localPropFile = rootProject.file("local.properties")
+        if (localPropFile.exists()) {
+            load(FileInputStream(localPropFile))
+        }
+    }
+
+    signingConfigs {
+        create("release") {
+            val storeFilePath = localProperties.getProperty("release.storeFile", "")
+            if (storeFilePath.isNotBlank()) {
+                storeFile = file(storeFilePath)
+            }
+            storePassword = localProperties.getProperty("release.storePassword", "")
+            keyAlias = localProperties.getProperty("release.keyAlias", "")
+            keyPassword = localProperties.getProperty("release.keyPassword", "")
+        }
+    }
+
     defaultConfig {
         applicationId = "com.xshe.quantum"
         minSdk = 35
         targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 253
-        versionName = "V2.5.3"
+        versionCode = 260
+        versionName = "V2.6.0"
     }
     packaging {
         resources {
@@ -56,7 +77,9 @@ android {
     }
     buildTypes {
         getByName("release") {
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
+            isProfileable = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

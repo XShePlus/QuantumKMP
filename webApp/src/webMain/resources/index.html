@@ -3,16 +3,19 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <meta name="theme-color" content="#1a1a1a">
+    <meta name="theme-color" content="#FEF7FF">
     <meta name="description" content="QuantumKMP — 跨平台在线听歌房间">
     <title>QuantumKMP</title>
     <link type="text/css" rel="stylesheet" href="styles.css">
+    <!-- 先拉入口脚本，避免等 DOM 解析到 body 底部才开始下载。字体不在 HTML/CSS 里预加载，
+         否则 4MB+ 的 TTF 会和 wasm/js 抢首屏带宽；Compose 启动后按需读取同一份资源。 -->
+    <link rel="preload" href="webApp.js" as="script">
 </head>
 <body>
 <div id="loading" aria-label="Loading">
     <svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 50 50" role="presentation">
-        <circle cx="25" cy="25" r="20" stroke="#3a3a3a" stroke-width="4" fill="none"/>
-        <circle cx="25" cy="25" r="20" stroke="#7c7cff" stroke-width="4" fill="none" stroke-linecap="round"
+        <circle cx="25" cy="25" r="20" stroke="currentColor" stroke-width="4" fill="none" opacity="0.25"/>
+        <circle cx="25" cy="25" r="20" stroke="#7c4dff" stroke-width="4" fill="none" stroke-linecap="round"
                 stroke-dasharray="90 125">
             <animateTransform attributeName="transform" type="rotate" from="0 25 25" to="360 25 25" dur="1s"
                               repeatCount="indefinite"/>
@@ -20,6 +23,53 @@
     </svg>
     <p id="loading-text">QuantumKMP 加载中…</p>
 </div>
+<script>
+    // ComposeViewport 的 canvas 在 open shadow root 内；querySelector 不能跨 shadow boundary。
+    // 该脚本必须在 webApp.js 前运行，否则快机型上可能错过 canvas 插入，loading 永远不收起。
+    (function() {
+        var loadingEl = document.getElementById('loading');
+        if (!loadingEl) return;
+        var done = false;
+        var obs = null;
+
+        function hideLoading() {
+            if (done) return;
+            done = true;
+            loadingEl.classList.add('hidden');
+            if (obs) obs.disconnect();
+        }
+
+        function findCanvasDeep(root) {
+            if (!root) return null;
+            if (root.nodeType === 1 && root.tagName === 'CANVAS') return root;
+            if (root.shadowRoot) {
+                var inShadow = findCanvasDeep(root.shadowRoot);
+                if (inShadow) return inShadow;
+            }
+            var kids = root.children || [];
+            for (var i = 0; i < kids.length; i++) {
+                var found = findCanvasDeep(kids[i]);
+                if (found) return found;
+            }
+            return null;
+        }
+
+        if (findCanvasDeep(document.body)) {
+            hideLoading();
+            return;
+        }
+
+        if (window.MutationObserver) {
+            obs = new MutationObserver(function() {
+                if (findCanvasDeep(document.body)) hideLoading();
+            });
+            obs.observe(document.body, { childList: true, subtree: true });
+        }
+
+        // 兜底：wasm 加载失败时也别永久挡住错误提示/页面。
+        setTimeout(hideLoading, 30000);
+    })();
+</script>
 <script type="application/javascript" src="webApp.js"></script>
 </body>
 </html>

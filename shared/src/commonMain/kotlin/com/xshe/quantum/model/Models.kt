@@ -30,6 +30,20 @@ data class ChatMessage(
     val content: String = ""
 )
 
+/**
+ * 服务端 room_update SSE 事件载荷。
+ *
+ * 服务端在房间成员变化（进/出/被踢）时推送此事件，包含当前人数与在线用户名列表，
+ * 客户端应直接据此更新 UI，而不是再额外请求一次 `/api/connect` 全量刷新。
+ *
+ * `max_number` 不在此载荷中——历史 room_list 缓存已持有，仍按需走 refreshRooms()。
+ */
+@Serializable
+data class RoomUpdate(
+    val present_number: Int = 0,
+    val users_list: List<String> = emptyList()
+)
+
 @Serializable
 data class SongListResponse(
     val songs: List<String> = emptyList(),

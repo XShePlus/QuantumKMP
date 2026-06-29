@@ -8,6 +8,24 @@ interface AudioPlayer {
     fun play(url: String)
     fun pause()
     fun stop()
+
+    /**
+     * Stop local playback and discard the current media source.
+     *
+     * Use this when leaving a room: keeping a browser Audio element with the old
+     * src loaded can let late media events or browser controls restart the track.
+     * Platforms without a retained media source can fall back to [stop].
+     */
+    fun stopAndClear() {
+        stop()
+    }
+
+    /**
+     * Enable or disable local playback commands for the current room lifecycle.
+     * Web implementations use this to reject late async media events after exit.
+     */
+    fun setPlaybackEnabled(enabled: Boolean) {}
+
     fun seekTo(positionMs: Int)
     fun release()
 

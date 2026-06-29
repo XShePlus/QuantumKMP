@@ -61,16 +61,21 @@ actual fun setupWebMediaSession(player: AudioPlayer, viewModel: QuantumViewModel
 
     val session: MediaSession = navigatorMediaSession()
 
-    session.setActionHandler(MediaSessionAction.play) { viewModel.togglePlayPause() }
-    session.setActionHandler(MediaSessionAction.pause) { viewModel.togglePlayPause() }
+    session.setActionHandler(MediaSessionAction.play) {
+        if (viewModel.isInRoom) viewModel.togglePlayPause()
+    }
+    session.setActionHandler(MediaSessionAction.pause) {
+        if (viewModel.isInRoom) viewModel.togglePlayPause()
+    }
     session.setActionHandler(MediaSessionAction.previoustrack) { viewModel.playPrevious() }
     session.setActionHandler(MediaSessionAction.nexttrack) { viewModel.playNext() }
     session.setActionHandler(MediaSessionAction.seekto) { details ->
         val time = details.seekTime ?: return@setActionHandler
+        if (!viewModel.isInRoom) return@setActionHandler
         viewModel.seekTo((time * 1000).toInt())
     }
     session.setActionHandler(MediaSessionAction.stop) {
-        viewModel.audioPlayer?.stop()
+        viewModel.stopPlayback()
     }
 
     session.playbackState = MediaSessionPlaybackState.none
@@ -87,29 +92,46 @@ actual fun setupWebMediaSession(player: AudioPlayer, viewModel: QuantumViewModel
             val track = state.track
             if (track.isBlank()) {
                 session.metadata = null
+                session.playbackState = MediaSessionPlaybackState.none
+                lastKnownPositionSec = 0.0
+                lastKnownDurationSec = 0.0
             } else {
                 val cover = if (viewModel.savedHost.isNotBlank()) {
                     viewModel.getCoverUrl(track)
                 } else ""
                 session.metadata = buildMetadata(track, state.user, state.room, cover)
+                session.playbackState = if (state.isPlaying) {
+                    MediaSessionPlaybackState.playing
+                } else {
+                    MediaSessionPlaybackState.paused
+                }
             }
-            session.playbackState = if (state.isPlaying) MediaSessionPlaybackState.playing else MediaSessionPlaybackState.paused
         }
     }
 
     scope.launch {
         while (isActive) {
-            if (player.isPlaying) {
-                val pos = player.currentPosition / 1000.0
-                val dur = player.duration / 1000.0
-                if (dur > 0) {
-                    updatePositionStateSafe(session, pos, dur)
-                }
+            val pos = player.currentPosition / 1000.0
+            val dur = player.duration / 1000.0
+            // 即使暂停也缓存最近一次非零位置 — 锁屏控件在暂停帧仍要看到稳定的时间
+            if (player.isPlaying || pos > 0) {
+                lastKnownPositionSec = pos
+            }
+            if (dur > 0) {
+                lastKnownDurationSec = dur
+            }
+            if (lastKnownDurationSec > 0) {
+                updatePositionStateSafe(session, lastKnownPositionSec, lastKnownDurationSec)
             }
             delay(UPDATE_INTERVAL_MS)
         }
     }
 }
+
+// 缓存：暂停时 player.currentPosition 不会自动归零，但用户期待"暂停前的最后位置"。
+// 锁屏 / 灵动岛控件持续读取 session.setPositionState，因此必须维护一份非零缓存。
+private var lastKnownPositionSec: Double = 0.0
+private var lastKnownDurationSec: Double = 0.0
 
 private fun updatePositionStateSafe(
     session: MediaSession,

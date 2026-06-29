@@ -39,6 +39,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
@@ -142,6 +143,13 @@ class MusicService : Service() {
 
     private var lastUpdateMediaSessionTime: Long = 0L
     private val UPDATE_MEDIA_SESSION_THROTTLE = 200L
+    private var lastMediaSessionPositionMs: Long = 0L
+    private var lastMediaSessionDurationMs: Long = 0L
+    private var lastMediaSessionIsPlaying: Boolean = false
+    private var pendingLocalSeekTargetMs: Int = -1
+    private var pendingLocalSeekTrack: String = ""
+    private var pendingLocalSeekIsExample: Boolean = false
+    private var pendingPlaybackPaused: Boolean? = null
 
     @Volatile
     private var lastApplyMusicStatusTime = 0L
@@ -236,6 +244,74 @@ class MusicService : Service() {
         }
     }
 
+    internal fun currentBestPositionMs(): Int {
+        if (pendingSeekAppliesToCurrentTrack()) return pendingLocalSeekTargetMs
+        if (canReadMediaPlayer()) return safeCurrentPositionMs()
+        return lastMediaSessionPositionMs.toInt().coerceAtLeast(0)
+    }
+
+    internal fun currentBestDurationMs(): Int {
+        if (canReadMediaPlayer()) return safeDurationMs().toInt()
+        return lastMediaSessionDurationMs.toInt().coerceAtLeast(0)
+    }
+
+    private fun currentBestPositionSec(): Int = currentBestPositionMs() / 1000
+
+    private fun rememberMediaSessionProgress(positionMs: Int, durationMs: Int = -1) {
+        lastMediaSessionPositionMs = positionMs.coerceAtLeast(0).toLong()
+        if (durationMs > 0) lastMediaSessionDurationMs = durationMs.toLong()
+    }
+
+    private fun rememberPendingSeek(positionMs: Int, isPlaying: Boolean = lastMediaSessionIsPlaying) {
+        pendingLocalSeekTargetMs = positionMs.coerceAtLeast(0)
+        pendingLocalSeekTrack = currentPlayingTrack
+        pendingLocalSeekIsExample = isPlayingExample
+        rememberMediaSessionProgress(pendingLocalSeekTargetMs)
+        updateMediaSession(isPlaying, force = true)
+    }
+
+    private fun consumePendingSeek(defaultPositionMs: Int): Int {
+        val target = if (pendingSeekAppliesToCurrentTrack()) pendingLocalSeekTargetMs else defaultPositionMs
+        clearPendingSeek()
+        rememberMediaSessionProgress(target)
+        return target
+    }
+
+    private fun pendingSeekAppliesToCurrentTrack(): Boolean =
+        pendingLocalSeekTargetMs >= 0 &&
+                pendingLocalSeekTrack == currentPlayingTrack &&
+                pendingLocalSeekIsExample == isPlayingExample
+
+    private fun clearPendingSeek() {
+        pendingLocalSeekTargetMs = -1
+        pendingLocalSeekTrack = ""
+        pendingLocalSeekIsExample = false
+    }
+
+    private fun resetMediaSessionProgress(positionMs: Int = 0) {
+        lastMediaSessionPositionMs = positionMs.coerceAtLeast(0).toLong()
+        lastMediaSessionDurationMs = 0L
+        clearPendingSeek()
+    }
+
+    internal fun isEffectivelyPlaying(): Boolean {
+        if (canReadMediaPlayer()) return safeIsPlaying()
+        pendingPlaybackPaused?.let { return !it }
+        return lastMediaSessionIsPlaying
+    }
+
+    private fun setPendingPlaybackPaused(paused: Boolean) {
+        pendingPlaybackPaused = paused
+        lastMediaSessionIsPlaying = !paused
+    }
+
+    private fun consumePendingPlaybackPaused(defaultPaused: Boolean): Boolean {
+        val paused = pendingPlaybackPaused ?: defaultPaused
+        pendingPlaybackPaused = null
+        lastMediaSessionIsPlaying = !paused
+        return paused
+    }
+
     /** 曲目播放完毕的回调（由 ServiceAudioPlayer / ViewModel 注入） */
     var onTrackCompletedCallback: ((String) -> Unit)? = null
 
@@ -304,6 +380,8 @@ class MusicService : Service() {
     companion object {
         const val ACTION_NEXT = "com.xshe.quantum.NEXT"
         const val ACTION_PREVIOUS = "com.xshe.quantum.PREVIOUS"
+        const val ACTION_PLAY = "com.xshe.quantum.PLAY"
+        const val ACTION_PAUSE = "com.xshe.quantum.PAUSE"
         const val ACTION_PLAY_PAUSE = "com.xshe.quantum.PLAY_PAUSE"
         const val ACTION_STOP = "com.xshe.quantum.STOP"
 
@@ -394,9 +472,11 @@ class MusicService : Service() {
         // 必须在 5s 内 startForeground，避免 ANR
         // 用 safeIsPlaying 替代直接读 isPlaying——onStartCommand 在 Service 刚启动时可能被调用，
         // 此时 mediaPlayer 可能在 reset 后的 Idle/Initialized 状态，读 isPlaying 会触发 -38
-        startForeground(NOTIFICATION_ID, createNotification(safeIsPlaying()))
+        startForeground(NOTIFICATION_ID, createNotification(isEffectivelyPlaying()))
 
         when (intent?.action) {
+            ACTION_PLAY -> playPlayback()
+            ACTION_PAUSE -> pausePlayback()
             ACTION_PLAY_PAUSE -> togglePlayPause()
             ACTION_NEXT -> playNext()
             ACTION_PREVIOUS -> playPrevious()
@@ -452,6 +532,8 @@ class MusicService : Service() {
     /** MainActivity.onNewIntent 转发：处理通知 PendingIntent */
     fun handleNotificationIntent(intent: Intent) {
         when (intent.action) {
+            ACTION_PLAY -> playPlayback()
+            ACTION_PAUSE -> pausePlayback()
             ACTION_PLAY_PAUSE -> togglePlayPause()
             ACTION_NEXT -> playNext()
             ACTION_PREVIOUS -> playPrevious()
@@ -465,148 +547,50 @@ class MusicService : Service() {
     private fun initMediaSession() {
         mediaSession = MediaSessionCompat(this, "QuantumMusicSession").apply {
             setCallback(object : MediaSessionCompat.Callback() {
-                override fun onPlay() { togglePlayPause() }
-                override fun onPause() { togglePlayPause() }
+                override fun onPlay() { playPlayback() }
+                override fun onPause() { pausePlayback() }
                 override fun onSkipToNext() { playNext() }
                 override fun onSkipToPrevious() { playPrevious() }
                 override fun onSeekTo(pos: Long) {
-                    val player = mediaPlayer ?: return
-                    val track = currentPlayingTrack
-                    val isExample = isPlayingExample
-                    // 同步 bug 修复：直接读 player.isPlaying 在过渡态（Preparing/Resetting）
-                    // 会抛 IllegalStateException；OnErrorListener 在异常抛出之前触发，
-                    // 把 mediaPlayerInError=true 设到正在准备中的 player 上，污染状态并让
-                    // 后续 canReadMediaPlayer 误判。用 safeIsPlaying() 守卫，canReadMediaPlayer
-                    // 返回 false 时 wantResume 也安全降为 false。
-                    val wantResume = safeIsPlaying()
-
-                    try {
-                        if (mediaPlayerInError) {
-                            // Error 状态下 player.seekTo() 会再触发 -38——走完整 reset+prepareAsync，
-                            // OnPrepared 触发时再 seekTo 到目标位置，让用户拖动灵动岛进度条真正生效。
-                            mediaPlayerInError = false
-                            lastManualActionTime = System.currentTimeMillis()
-                            lastErrorTime = 0L  // 主动 seek 应当不受 5s 退避限制
-                            if (track.isBlank()) {
-                                player.reset()
-                                updateMediaSession(false)
-                                return
-                            }
-                            val playUrl = if (isExample) {
-                                QuantumApi.getExampleStreamUrl(hostName, track)
-                            } else {
-                                QuantumApi.getStreamUrl(hostName, roomName, track)
-                            }
-                            isSwitchingTrack = true
-                            try { player.reset() } catch (_: Exception) {}
-                            mediaPlayerInTransientState = true
-                            player.setDataSource(playUrl)
-                            // 用本地 val 持有 listener,既可拿到清晰标签 return@seekHandler,
-                            // 又与同步 bug 修复的 identity check 语义兼容(标签 lambda 与
-                            // 属性赋值 lambda 在功能上等价,这里仅为了 label 可见性)。
-                            val seekHandler: (Any) -> Unit = handler@{ tag ->
-                                // 同步 bug 修复：seek-to 错误恢复路径的 listener 之前没有 identity check，
-                                // 与 [[android-listener-identity]] 记录的 doPlayTrack 同源问题——若 SSE
-                                // 在 STATE_READY 触发前到达并启动 applyMusicStatusInternal 替换
-                                // mediaPlayer，旧 wrapper 的回调会在新 wrapper 已建好后到达，调用
-                                // mediaPlayer?.start() 等会污染新 player 状态并让 canReadMediaPlayer()
-                                // 误判。identity check 用 wrapper 的 identityTag 把 stale 回调挡掉。
-                                if (mediaPlayer?.identityTag() !== tag) return@handler
-                                isSwitchingTrack = false
-                                mediaPlayerInTransientState = false
-                                mediaPlayerInError = false
-                                mediaPlayer?.seekTo(pos.toInt())
-                                if (wantResume) mediaPlayer?.start()
-                                mainScope.launch {
-                                    updateMediaSession(wantResume)
-                                    updateMusicStatusToServer(
-                                        isPause = !wantResume,
-                                        time = pos.toInt() / 1000,
-                                        musicName = track,
-                                        isExample = isExample
-                                    )
-                                }
-                            }
-                            player.onPrepared = seekHandler
-                            player.onError = errHandler@{ what, extra ->
-                                if (mediaPlayer?.identityTag() !== player.identityTag()) return@errHandler true
-                                Log.e("MusicService", "onSeekTo prepare error: what=$what extra=$extra")
-                                isSwitchingTrack = false
-                                lastErrorTime = System.currentTimeMillis()
-                                mediaPlayerInError = true
-                                mediaPlayerInTransientState = false
-                                true
-                            }
-                            player.onCompletion = compHandler@{
-                                if (mediaPlayer?.identityTag() !== player.identityTag()) return@compHandler
-                                mainScope.launch {
-                                    updateMusicStatusToServer(
-                                        isPause = true, time = 0,
-                                        musicName = currentPlayingTrack
-                                    )
-                                    onTrackCompletedCallback?.invoke(currentPlayingTrack)
-                                    servicePlayer.onCompletion?.invoke()
-                                }
-                            }
-                            player.prepareAsync()
-                            // 立即刷新进度条到目标位置，让用户看到拖动有响应
-                            val snapPos = pos.toInt()
-                            val state = PlaybackStateCompat.Builder()
-                                .setState(
-                                    if (wantResume) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED,
-                                    snapPos.toLong(),
-                                    if (wantResume) 1.0f else 0.0f
-                                )
-                                .setActions(
-                                    PlaybackStateCompat.ACTION_PLAY or
-                                            PlaybackStateCompat.ACTION_PAUSE or
-                                            PlaybackStateCompat.ACTION_PLAY_PAUSE or
-                                            PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
-                                            PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
-                                            PlaybackStateCompat.ACTION_SEEK_TO
-                                )
-                                .build()
-                            this@MusicService.mediaSession.setPlaybackState(state)
-                            return
-                        }
-
-                        // 正常路径：player 在 Started/Paused/Prepared 等可 seek 状态
-                        // 同样守 canReadMediaPlayer：SSE 在 onSeekTo 进入瞬间刚触发 applyMusicStatus
-                        // 切到新 track，新 player 还在 Preparing，此时下面 player.seekTo 会 -38。
-                        if (!canReadMediaPlayer()) return
-                        val localIsPlaying = safeIsPlaying()
-                        player.seekTo(pos.toInt())
-                        // 同步 bug 修复：正常 seek 路径之前没有设置 lastManualActionTime，
-                        // 导致 SSE 回显本机刚 seek 的位置时被 applyMusicStatusInternal / 节流挡不住，
-                        // 用户拖动灵动岛进度条可能反复触发 seek 抖动。Error 恢复路径已在上面设置过。
-                        lastManualActionTime = System.currentTimeMillis()
-                        updateMediaSession(localIsPlaying)
-                        if (currentPlayingTrack.isNotBlank()) {
-                            updateMusicStatusToServer(
-                                isPause = !localIsPlaying,
-                                time = pos.toInt() / 1000,
-                                musicName = currentPlayingTrack,
-                                isExample = isPlayingExample
-                            )
-                        }
-                    } catch (_: Exception) {}
+                    val target = pos.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                    seekTo(target)
                 }
             })
             isActive = true
         }
     }
 
-    private fun updateMediaSession(isPlaying: Boolean) {
+    private fun updateMediaSession(isPlaying: Boolean, force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (now - lastUpdateMediaSessionTime < UPDATE_MEDIA_SESSION_THROTTLE) return
+        if (!force && now - lastUpdateMediaSessionTime < UPDATE_MEDIA_SESSION_THROTTLE) return
         lastUpdateMediaSessionTime = now
 
         val readable = canReadMediaPlayer()
+        val positionMs: Long
+        val durationMs: Long
+
+        if (readable) {
+            val safePosition = if (pendingSeekAppliesToCurrentTrack()) {
+                pendingLocalSeekTargetMs
+            } else {
+                safeCurrentPositionMs().coerceAtLeast(0)
+            }
+            val safeDuration = safeDurationMs()
+                .coerceIn(0L, Int.MAX_VALUE.toLong())
+                .toInt()
+            rememberMediaSessionProgress(safePosition, safeDuration)
+            positionMs = safePosition.toLong()
+            durationMs = if (safeDuration > 0) safeDuration.toLong() else lastMediaSessionDurationMs
+        } else {
+            positionMs = currentBestPositionMs().toLong()
+            durationMs = currentBestDurationMs().toLong()
+        }
+        lastMediaSessionIsPlaying = isPlaying
 
         val state = PlaybackStateCompat.Builder()
             .setState(
                 if (isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED,
-                if (readable) try { (mediaPlayer?.getCurrentPosition() ?: 0).toLong() } catch (_: Exception) { 0L } else 0L,
+                positionMs,
                 if (isPlaying) 1.0f else 0.0f
             )
             .setActions(
@@ -623,7 +607,7 @@ class MusicService : Service() {
         val metadataBuilder = MediaMetadataCompat.Builder()
             .putString(MediaMetadataCompat.METADATA_KEY_TITLE, currentPlayingTrack.ifBlank { "Quantum 一起听" })
             .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, roomName.ifBlank { "未知房间" })
-            .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, if (readable) try { mediaPlayer?.getDuration()?.toLong() ?: 0L } catch (_: Exception) { 0L } else 0L)
+            .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durationMs)
 
         currentAlbumArt?.let {
             metadataBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, it)
@@ -759,7 +743,7 @@ class MusicService : Service() {
 
         if (changed) {
             // 房间变化时立即刷新 MediaSession 元数据（灵动岛 / 锁屏），否则会沿用旧房间名
-            updateMediaSession(safeIsPlaying())
+            updateMediaSession(isEffectivelyPlaying(), force = true)
         }
 
         if (host.isNotBlank() && room.isNotBlank() && room != "null") {
@@ -846,47 +830,12 @@ class MusicService : Service() {
     }
 
     fun togglePlayPause(): Boolean {
-        return mediaPlayer?.let { player ->
-            if (mediaPlayerInError) {
-                // Error 状态下 pause/start/currentPosition 都会触发 OnErrorListener（-38）并死循环
-                // 静默返回当前名义状态：用户点的就是已暂停，让用户再点一次触发重新 prepare
-                return@let mediaPlayer?.let { mp ->
-                    // 仍然把"预期"状态同步给服务器，但不去碰 player
-                    // 用 safeIsPlaying 替代直接读 isPlaying
-                    val wantPlaying = !safeIsPlaying()
-                    updateMusicStatusToServer(
-                        isPause = !wantPlaying,
-                        time = 0,
-                        musicName = currentPlayingTrack
-                    )
-                    !wantPlaying
-                } ?: false
-            }
-            // 过渡态下 player.pause()/start() 也会触发 -38，直接同步"预期"状态给服务器
-            if (mediaPlayerInTransientState) {
-                val wantPlaying = !safeIsPlaying()
-                updateMusicStatusToServer(
-                    isPause = !wantPlaying,
-                    time = 0,
-                    musicName = currentPlayingTrack
-                )
-                return@let wantPlaying
-            }
-            val isP = safeIsPlaying()
-            if (isP) {
-                player.pause()
-                lastManualActionTime = System.currentTimeMillis()
-                updateMusicStatusToServer(isPause = true, time = safeCurrentPositionMs() / 1000)
-                updateNotification(false)
-                false
-            } else {
-                player.start()
-                lastManualActionTime = System.currentTimeMillis()
-                updateMusicStatusToServer(isPause = false, time = safeCurrentPositionMs() / 1000)
-                updateNotification(true)
-                true
-            }
-        } ?: false
+        return if (isEffectivelyPlaying()) {
+            pausePlayback()
+            false
+        } else {
+            playPlayback()
+        }
     }
 
     fun stopMusic() {
@@ -909,43 +858,124 @@ class MusicService : Service() {
             }
             withContext(Dispatchers.Main) {
                 isSwitchingTrack = false
+                setPendingPlaybackPaused(true)
+                resetMediaSessionProgress(0)
+                lastReportedPositionSec = -1
                 updateNotification(false)
             }
         }
     }
 
-    fun pausePlayback() {
+    fun playPlayback(): Boolean {
+        if (currentPlayingTrack.isBlank()) return false
+        lastManualActionTime = System.currentTimeMillis()
+        setPendingPlaybackPaused(false)
+
+        if (!canReadMediaPlayer()) {
+            updateMusicStatusToServer(
+                isPause = false,
+                time = currentBestPositionSec(),
+                musicName = currentPlayingTrack,
+                isExample = isPlayingExample
+            )
+            forceUpdateNotification(true)
+            return true
+        }
+
+        val player = mediaPlayer ?: return false
+        return try {
+            if (!safeIsPlaying()) player.start()
+            rememberMediaSessionProgress(
+                safeCurrentPositionMs(),
+                safeDurationMs().coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            )
+            updateMusicStatusToServer(
+                isPause = false,
+                time = currentBestPositionSec(),
+                musicName = currentPlayingTrack,
+                isExample = isPlayingExample
+            )
+            forceUpdateNotification(true)
+            true
+        } catch (e: Exception) {
+            Log.w("MusicService", "playPlayback exception: ${e.message}")
+            false
+        }
+    }
+
+    fun pausePlayback(): Boolean {
+        if (currentPlayingTrack.isBlank()) return false
+        lastManualActionTime = System.currentTimeMillis()
+        setPendingPlaybackPaused(true)
+
+        if (!canReadMediaPlayer()) {
+            updateMusicStatusToServer(
+                isPause = true,
+                time = currentBestPositionSec(),
+                musicName = currentPlayingTrack,
+                isExample = isPlayingExample
+            )
+            forceUpdateNotification(false)
+            return false
+        }
+
         try {
-            // 守卫：Error/过渡态上 pause()/isPlaying/currentPosition 都会触发 -38
-            if (!canReadMediaPlayer()) {
-                updateMusicStatusToServer(isPause = true, time = 0, musicName = currentPlayingTrack)
-                return
-            }
             mediaPlayer?.let { player ->
-                player.pause()
-                lastManualActionTime = System.currentTimeMillis()
-                updateMusicStatusToServer(isPause = true, time = safeCurrentPositionMs() / 1000)
-                updateNotification(false)
+                if (safeIsPlaying()) player.pause()
+                rememberMediaSessionProgress(
+                    safeCurrentPositionMs(),
+                    safeDurationMs().coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                )
+                updateMusicStatusToServer(
+                    isPause = true,
+                    time = currentBestPositionSec(),
+                    musicName = currentPlayingTrack,
+                    isExample = isPlayingExample
+                )
+                forceUpdateNotification(false)
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w("MusicService", "pausePlayback exception: ${e.message}")
+        }
+        return false
     }
 
     fun seekTo(positionMs: Int) {
-        // Error/过渡态下 seekTo 会触发 -38。ServiceAudioPlayer.seekTo 已经先做过守卫，
-        // 但这里还是加一道防御。
-        if (!canReadMediaPlayer()) return
+        if (currentPlayingTrack.isBlank()) return
+        val targetMs = positionMs.coerceAtLeast(0)
+        val wasPlaying = isEffectivelyPlaying()
+        lastManualActionTime = System.currentTimeMillis()
+        rememberPendingSeek(targetMs, wasPlaying)
+
+        if (!canReadMediaPlayer()) {
+            updateMusicStatusToServer(
+                isPause = !wasPlaying,
+                time = targetMs / 1000,
+                musicName = currentPlayingTrack,
+                isExample = isPlayingExample
+            )
+            forceUpdateNotification(wasPlaying)
+            return
+        }
+
         val player = mediaPlayer ?: return
         try {
-            player.seekTo(positionMs)
-            // 同步 bug 修复：原版 seekTo 不更新 lastManualActionTime，留下竞态窗口——
-            // Android 用户在 t=0 seek 到 60s，另一端（Web）在 t≈-1s 也 seek 过到 30s
-            // 但 SSE 还在路上；t≈100ms Web 的旧 SSE 到达 Android 时，cooldown 已过期，
-            // applyMusicStatusInternal 的 else 分支看到 diff=30s 把 Android 弹回 30s，
-            // 撤销刚刚 Android 用户的 seek 操作。pausePlayback/playTrackInternal/
-            // togglePlayPause 都更新此时间戳，seekTo 缺失是不一致——补齐。
-            lastManualActionTime = System.currentTimeMillis()
-            updateMediaSession(safeIsPlaying())
-        } catch (_: Exception) {}
+            player.seekTo(targetMs)
+            rememberMediaSessionProgress(
+                targetMs,
+                safeDurationMs().coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            )
+            updateMusicStatusToServer(
+                isPause = !wasPlaying,
+                time = targetMs / 1000,
+                musicName = currentPlayingTrack,
+                isExample = isPlayingExample
+            )
+            forceUpdateNotification(wasPlaying)
+            clearPendingSeek()
+        } catch (e: Exception) {
+            Log.w("MusicService", "seekTo exception: ${e.message}")
+        }
     }
 
     fun playTrack(fileName: String, isExample: Boolean) {
@@ -962,6 +992,7 @@ class MusicService : Service() {
         callback: ((Boolean) -> Unit)?
     ) {
         lastManualActionTime = System.currentTimeMillis()
+        setPendingPlaybackPaused(false)
 
         val playUrl = if (isExample) {
             QuantumApi.getExampleStreamUrl(hostName, fileName)
@@ -1032,6 +1063,7 @@ class MusicService : Service() {
         currentPlayingTrack = fileName
         isPlayingExample = isExample
         isSwitchingTrack = true
+        resetMediaSessionProgress(0)
 
         // 立即从缓存取封面以避免通知图标闪烁
         currentAlbumArt = getCachedAlbumArt(fileName, isExample)
@@ -1132,10 +1164,20 @@ class MusicService : Service() {
                 mediaPlayerInTransientState = false
                 mediaPlayerInError = false
                 playerEverPrepared = true
-                mediaPlayer?.start()
+                val targetMs = consumePendingSeek(0)
+                if (targetMs > 0) mediaPlayer?.seekTo(targetMs)
+                val paused = consumePendingPlaybackPaused(false)
+                if (!paused) mediaPlayer?.start()
+                val durationMs = safeDurationMs().coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                rememberMediaSessionProgress(targetMs, durationMs)
                 mainScope.launch {
-                    forceUpdateNotification(true)
-                    updateMusicStatusToServer(isPause = false, time = 0, musicName = fileName, isExample = isExample)
+                    forceUpdateNotification(!paused)
+                    updateMusicStatusToServer(
+                        isPause = paused,
+                        time = targetMs / 1000,
+                        musicName = fileName,
+                        isExample = isExample
+                    )
                     callback?.invoke(true)
                     servicePlayer.onPrepared?.invoke()
                 }
@@ -1165,11 +1207,11 @@ class MusicService : Service() {
             player.onCompletion = playCompHandler@{
                 if (mediaPlayer?.identityTag() !== player.identityTag()) return@playCompHandler
                 mainScope.launch {
+                    lastManualActionTime = System.currentTimeMillis()
+                    setPendingPlaybackPaused(true)
+                    resetMediaSessionProgress(0)
+                    lastReportedPositionSec = -1
                     updateNotification(false)
-                    updateMusicStatusToServer(
-                        isPause = true, time = 0,
-                        musicName = currentPlayingTrack
-                    )
                     onTrackCompletedCallback?.invoke(currentPlayingTrack)
                     servicePlayer.onCompletion?.invoke()
                 }
@@ -1199,6 +1241,7 @@ class MusicService : Service() {
         val sTime = json["current_music_time"]?.jsonPrimitive?.intOrNull ?: 0
         val sMusic = json["current_music"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val sExampleMode = json["is_playing_example"]?.jsonPrimitive?.booleanOrNull ?: false
+        val sUpdateTime = json["update_time"]?.jsonPrimitive?.longOrNull ?: 0L
         val applied = applyMusicStatusInternal(sPause, sTime, sMusic, sExampleMode)
         if (applied) {
             servicePlayer.onRemoteMusicStatus?.invoke(
@@ -1206,7 +1249,8 @@ class MusicService : Service() {
                     is_music_pause = sPause,
                     current_music_time = sTime,
                     current_music = sMusic,
-                    is_playing_example = sExampleMode
+                    is_playing_example = sExampleMode,
+                    update_time = sUpdateTime
                 )
             )
         }
@@ -1279,6 +1323,8 @@ class MusicService : Service() {
                 currentPlayingTrack = sMusic
                 isPlayingExample = sExampleMode
                 isSwitchingTrack = true
+                resetMediaSessionProgress(sTime * 1000)
+                setPendingPlaybackPaused(sPause)
 
                 loadAlbumArtAsync(sMusic, sExampleMode)
 
@@ -1343,9 +1389,13 @@ class MusicService : Service() {
                         mediaPlayerInTransientState = false
                         mediaPlayerInError = false
                         playerEverPrepared = true
-                        mediaPlayer?.seekTo(sTime * 1000)
-                        if (!sPause) mediaPlayer?.start()
-                        mainScope.launch { forceUpdateNotification(!sPause) }
+                        val targetMs = consumePendingSeek(sTime * 1000)
+                        if (targetMs > 0) mediaPlayer?.seekTo(targetMs)
+                        val paused = consumePendingPlaybackPaused(sPause)
+                        if (!paused) mediaPlayer?.start()
+                        val durationMs = safeDurationMs().coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                        rememberMediaSessionProgress(targetMs, durationMs)
+                        mainScope.launch { forceUpdateNotification(!paused) }
                     }
                     player.onPrepared = statusHandler
                     player.onError = statusErrHandler@{ what, extra ->
@@ -1371,8 +1421,11 @@ class MusicService : Service() {
                     player.onCompletion = statusCompHandler@{
                         if (mediaPlayer?.identityTag() !== player.identityTag()) return@statusCompHandler
                         mainScope.launch {
+                            lastManualActionTime = System.currentTimeMillis()
+                            setPendingPlaybackPaused(true)
+                            resetMediaSessionProgress(0)
+                            lastReportedPositionSec = -1
                             updateNotification(false)
-                            updateMusicStatusToServer(isPause = true, time = 0, musicName = currentPlayingTrack)
                             onTrackCompletedCallback?.invoke(currentPlayingTrack)
                             servicePlayer.onCompletion?.invoke()
                         }
@@ -1414,7 +1467,11 @@ class MusicService : Service() {
                     }
                     val localSec = safeCurrentPositionMs() / 1000
                     if (sPause) {
-                        if (abs(localSec - sTime) > 2) player.seekTo(sTime * 1000)
+                        if (abs(localSec - sTime) > 2) {
+                            player.seekTo(sTime * 1000)
+                            rememberMediaSessionProgress(sTime * 1000, durationMs)
+                            updateMediaSession(false, force = true)
+                        }
                     } else {
                         // 同步 bug 修复：原版仅向前 seek（sTime > localSec + 3），
                         // Web→Android 路径下 Web 用户往后拖进度条时 Android 不会跟随。
@@ -1424,6 +1481,8 @@ class MusicService : Service() {
                         val diff = sTime - localSec
                         if (diff > 3 || diff < -3) {
                             player.seekTo(sTime * 1000)
+                            rememberMediaSessionProgress(sTime * 1000, durationMs)
+                            updateMediaSession(true, force = true)
                         }
                     }
                 }
@@ -1561,7 +1620,7 @@ class MusicService : Service() {
             if (currentPlayingTrack == trackName) {
                 currentAlbumArt = cached
                 Handler(Looper.getMainLooper()).post {
-                    forceUpdateNotification(safeIsPlaying())
+                    forceUpdateNotification(isEffectivelyPlaying())
                 }
             }
             return
@@ -1600,7 +1659,7 @@ class MusicService : Service() {
                     Handler(Looper.getMainLooper()).post {
                         if (currentPlayingTrack == trackName) {
                             currentAlbumArt = bitmap
-                            forceUpdateNotification(safeIsPlaying())
+                            forceUpdateNotification(isEffectivelyPlaying())
                         }
                     }
                 }
@@ -1613,7 +1672,7 @@ class MusicService : Service() {
     private fun forceUpdateNotification(isPlaying: Boolean) {
         val nm = getSystemService(NotificationManager::class.java)
         nm?.cancel(NOTIFICATION_ID)
-        updateMediaSession(isPlaying)
+        updateMediaSession(isPlaying, force = true)
         nm?.notify(NOTIFICATION_ID, createNotification(isPlaying))
     }
 
@@ -1652,9 +1711,10 @@ class MusicService : Service() {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
         }
+        val playPauseAction = if (isPlaying) ACTION_PAUSE else ACTION_PLAY
         val playPauseIntent = PendingIntent.getService(
             this, 1,
-            Intent(this, MusicService::class.java).setAction(ACTION_PLAY_PAUSE),
+            Intent(this, MusicService::class.java).setAction(playPauseAction),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val nextIntent = PendingIntent.getService(

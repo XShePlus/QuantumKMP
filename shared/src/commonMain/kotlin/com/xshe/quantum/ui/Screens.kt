@@ -21,6 +21,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -35,6 +36,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.xshe.quantum.api.SseConnectionState
+import com.xshe.quantum.api.currentTimeMillis
 import com.xshe.quantum.model.formatTime
 import com.xshe.quantum.viewmodel.QuantumViewModel
 import kotlinx.coroutines.delay
@@ -303,9 +305,11 @@ private fun DesktopSidebar(
     if (showPlusRoomDialog) {
         PlusRoomDialog(
             onDismissRequest = { showPlusRoomDialog = false },
+            isRoomNameTaken = viewModel::roomNameExists,
             onConfirmation = { name, maxNumber, cancelTime, password ->
-                viewModel.createRoom(name, maxNumber, cancelTime, password)
-                showPlusRoomDialog = false
+                if (viewModel.createRoom(name, maxNumber, cancelTime, password)) {
+                    showPlusRoomDialog = false
+                }
             }
         )
     }
@@ -984,9 +988,11 @@ fun HostList(viewModel: QuantumViewModel) {
     if (showPlusRoomDialog) {
         PlusRoomDialog(
             onDismissRequest = { showPlusRoomDialog = false },
+            isRoomNameTaken = viewModel::roomNameExists,
             onConfirmation = { name, maxNumber, cancelTime, password ->
-                viewModel.createRoom(name, maxNumber, cancelTime, password)
-                showPlusRoomDialog = false
+                if (viewModel.createRoom(name, maxNumber, cancelTime, password)) {
+                    showPlusRoomDialog = false
+                }
             }
         )
     }
@@ -1239,12 +1245,49 @@ fun ConnectListItem(
                 }
             }
             if (!isSelected) {
-                Text(
-                    text = listItem.itemStatus,
-                    color = if (listItem.itemStatus == "√") Color(0xFF4CAF50) else Color.Gray,
-                    fontWeight = FontWeight.Bold
-                )
+                RoomAvailabilityIndicator(statusText = listItem.itemStatus)
             }
+        }
+    }
+}
+
+@Composable
+private fun RoomAvailabilityIndicator(statusText: String) {
+    val isAvailable = statusText == "√" || statusText == "✔"
+    val indicatorColor = if (isAvailable) Color(0xFF4CAF50) else Color.Gray
+
+    Box(
+        modifier = Modifier.size(20.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        if (isAvailable) {
+            Box(
+                modifier = Modifier
+                    .offset(x = (-4).dp, y = 2.dp)
+                    .size(width = 8.dp, height = 2.5.dp)
+                    .rotate(45f)
+                    .background(indicatorColor, RoundedCornerShape(2.dp))
+            )
+            Box(
+                modifier = Modifier
+                    .offset(x = 3.dp, y = (-1).dp)
+                    .size(width = 14.dp, height = 2.5.dp)
+                    .rotate(-45f)
+                    .background(indicatorColor, RoundedCornerShape(2.dp))
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(width = 14.dp, height = 2.5.dp)
+                    .rotate(45f)
+                    .background(indicatorColor, RoundedCornerShape(2.dp))
+            )
+            Box(
+                modifier = Modifier
+                    .size(width = 14.dp, height = 2.5.dp)
+                    .rotate(-45f)
+                    .background(indicatorColor, RoundedCornerShape(2.dp))
+            )
         }
     }
 }
@@ -1256,12 +1299,15 @@ fun ConnectListItem(
 @Composable
 fun PlusRoomDialog(
     onDismissRequest: () -> Unit,
+    isRoomNameTaken: (String) -> Boolean = { false },
     onConfirmation: (String, Int, Int, String) -> Unit,
 ) {
     var roomName by remember { mutableStateOf("") }
     var maxNumber by remember { mutableStateOf(2f) }
     var cancelTime by remember { mutableStateOf(60f) }
     var password by remember { mutableStateOf("") }
+    val trimmedRoomName = roomName.trim()
+    val isDuplicateRoomName = trimmedRoomName.isNotBlank() && isRoomNameTaken(trimmedRoomName)
 
     Dialog(onDismissRequest = onDismissRequest) {
         Card(
@@ -1282,8 +1328,16 @@ fun PlusRoomDialog(
                         value = roomName,
                         onValueChange = { roomName = it },
                         label = "房间名称",
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = if (isDuplicateRoomName) 4.dp else 16.dp),
                     )
+                    if (isDuplicateRoomName) {
+                        Text(
+                            text = "已存在同名房间",
+                            style = MiuixTheme.textStyles.body2,
+                            color = Color(0xFFD32F2F),
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
+                        )
+                    }
 
                     TextField(
                         value = password,
@@ -1316,8 +1370,9 @@ fun PlusRoomDialog(
                 ) {
                     TextButton(onClick = onDismissRequest, text = "取消")
                     TextButton(
-                        onClick = { onConfirmation(roomName, maxNumber.toInt(), cancelTime.toInt(), password) },
-                        text = "确认添加"
+                        onClick = { onConfirmation(trimmedRoomName, maxNumber.toInt(), cancelTime.toInt(), password) },
+                        text = "确认添加",
+                        enabled = trimmedRoomName.isNotBlank() && !isDuplicateRoomName
                     )
                 }
             }
@@ -1541,13 +1596,15 @@ fun MusicView(viewModel: QuantumViewModel) {
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        Box(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.TopCenter)
-                    .padding(top = 16.dp, end = 16.dp),
-                horizontalArrangement = Arrangement.SpaceBetween
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 16.dp, start = 16.dp, end = 16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier.size(48.dp),
+                contentAlignment = Alignment.Center
             ) {
                 if (!viewModel.isExampleMode) {
                     var isPicking by remember { mutableStateOf(false) }
@@ -1563,7 +1620,8 @@ fun MusicView(viewModel: QuantumViewModel) {
                                 isPicking = false
                             }
                         },
-                        enabled = !isPicking && !viewModel.isUploading
+                        enabled = !isPicking && !viewModel.isUploading,
+                        modifier = Modifier.fillMaxSize()
                     ) {
                         Icon(
                             imageVector = MiuixIcons.Add,
@@ -1572,22 +1630,24 @@ fun MusicView(viewModel: QuantumViewModel) {
                         )
                     }
                 }
+            }
 
-                Row(
-                    modifier = Modifier.combinedClickable(
-                        onClick = { viewModel.toggleExampleMode(!viewModel.isExampleMode) },
-                        indication = LocalIndication.current,
-                        interactionSource = remember { MutableInteractionSource() }
-                    ),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    Text("模板音乐库", modifier = Modifier.padding(end = 16.dp))
-                    Switch(
-                        checked = viewModel.isExampleMode,
-                        onCheckedChange = { viewModel.toggleExampleMode(it) },
-                        modifier = Modifier.scale(1.1f),
-                    )
-                }
+            Spacer(modifier = Modifier.weight(1f))
+
+            Row(
+                modifier = Modifier.combinedClickable(
+                    onClick = { viewModel.toggleExampleMode(!viewModel.isExampleMode) },
+                    indication = LocalIndication.current,
+                    interactionSource = remember { MutableInteractionSource() }
+                ),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("模板音乐库", modifier = Modifier.padding(end = 16.dp))
+                Switch(
+                    checked = viewModel.isExampleMode,
+                    onCheckedChange = { viewModel.toggleExampleMode(it) },
+                    modifier = Modifier.scale(1.1f),
+                )
             }
         }
 
@@ -1825,18 +1885,35 @@ fun LoadingDialog() {
 fun PlayerControlBar(viewModel: QuantumViewModel) {
     var currentPos by remember { mutableStateOf(0f) }
     var isDragging by remember { mutableStateOf(false) }
+    // 同步 bug 修复:用户刚松开滑动条时,HTML5 audio 的 currentTime setter 是异步的——
+    // 调完 audio.currentTime=X 后立即读 audio.currentTime 仍返回旧值,直到 'seeked' 事件
+    // 触发后才更新。200ms 轮询在 seek 期间会读到旧值,Slider 视觉上"反弹"一下回到拖动前
+    // 位置才追上目标。记录最近一次手动 seek 的时间戳,SeekGuard 期间（300ms）轮询跳过
+    // currentPosition 读取,Slider 保持用户拖到的位置;超过 300ms 后下一轮再同步实际位置
+    // (此时 audio 已经 seeked 到目标,currentTime 准确)。
+    var lastSeekMs by remember { mutableStateOf(0L) }
     val player = viewModel.audioPlayer
     val duration = remember(player?.duration) {
         (player?.duration ?: 0).toFloat().coerceAtLeast(1f)
     }
 
     LaunchedEffect(viewModel.isPlaying, player) {
+        // 同步 bug 修复：原版 1s 轮询导致 Web→Web/Mobile→Web 同步时滑动条视觉滞后 0-1s。
+        // 混合房间场景（手机端 5s 周期上报后服务端推回 Web）下,1s 轮询让用户看到的是
+        // "滑动条追了 1 秒才到位"。200ms 在 5Hz 刷新率和 CPU 之间取平衡,既快又不会让
+        // 低端 wasmJs 跑 60fps 的 player.currentPosition getter 拖累渲染。
         if (viewModel.isPlaying && player != null) {
             while (viewModel.isPlaying) {
                 if (!isDragging) {
+                    val now = currentTimeMillis()
+                    // SeekGuard 期间跳过读取 — audio.currentTime 还在异步 settle
+                    if (now - lastSeekMs < 300L) {
+                        delay(50)
+                        continue
+                    }
                     currentPos = player.currentPosition.toFloat()
                 }
-                delay(1000)
+                delay(200)
             }
         } else {
             player?.let { currentPos = it.currentPosition.toFloat() }
@@ -1869,6 +1946,9 @@ fun PlayerControlBar(viewModel: QuantumViewModel) {
                 },
                 onValueChangeFinished = {
                     isDragging = false
+                    // 同步 bug 修复:同时设 lastSeekMs 让 200ms 轮询在 HTML5 audio 异步
+                    // seek 完成前不读取 currentPosition(避免 Slider 视觉反弹)。
+                    lastSeekMs = currentTimeMillis()
                     viewModel.seekTo(currentPos.toInt())
                 },
                 valueRange = 0f..duration,
@@ -1898,7 +1978,11 @@ fun PlayerControlBar(viewModel: QuantumViewModel) {
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (viewModel.isPlaying) "正在播放" else "暂停中",
+                    text = when {
+                        viewModel.audioPlayer?.needsUserGestureToStart == true -> "点击播放按钮开始"
+                        viewModel.isPlaying -> "正在播放"
+                        else -> "暂停中"
+                    },
                     style = MiuixTheme.textStyles.body2,
                     color = MiuixTheme.colorScheme.primary
                 )
@@ -1934,13 +2018,28 @@ fun PlayerControlBar(viewModel: QuantumViewModel) {
                         .background(MiuixTheme.colorScheme.primary, CircleShape)
                         .clickable {
                             if (viewModel.currentPlayingTrack.isBlank()) return@clickable
-                            viewModel.togglePlayPause()
+                            // 同步 bug 修复：Web 端首次进入房间被 SSE 推送触发播放时,
+                            // 浏览器 autoplay policy 拦截 Audio.play()。此时 audioPlayer
+                            // 会把播放延后到 markUserGestureConsumed,UI 显示 "isPlaying=true"
+                            // 但实际没声。改用 requestRemotePlayback 路径：消费手势后
+                            // 主动 play(URL),让 canplay 监听器里的 .play() 真正响。
+                            if (viewModel.audioPlayer?.needsUserGestureToStart == true) {
+                                viewModel.requestRemotePlayback()
+                            } else {
+                                viewModel.togglePlayPause()
+                            }
                         },
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = if (viewModel.isPlaying) MiuixIcons.Pause else MiuixIcons.Play,
-                        contentDescription = null,
+                        imageVector = when {
+                            viewModel.isPlaying -> MiuixIcons.Pause
+                            viewModel.audioPlayer?.needsUserGestureToStart == true -> MiuixIcons.Play
+                            else -> MiuixIcons.Play
+                        },
+                        contentDescription = if (viewModel.audioPlayer?.needsUserGestureToStart == true)
+                            "点击开始播放(解锁浏览器自动播放限制)"
+                        else null,
                         tint = MiuixTheme.colorScheme.onPrimary,
                         modifier = Modifier.size(32.dp)
                     )

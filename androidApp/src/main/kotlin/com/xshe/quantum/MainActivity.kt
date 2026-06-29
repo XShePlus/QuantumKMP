@@ -15,10 +15,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.ui.platform.LocalContext
 import androidx.core.app.ActivityCompat
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import com.xshe.quantum.filepicker.AndroidFilePicker
 import com.xshe.quantum.service.MusicService
 
@@ -40,6 +39,12 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // 必须先于 super.onCreate() 调用 SplashScreen API。
+        // 启动时系统会显示 AndroidManifest 上配的 Theme.Quantum.Starting（icon + 背景色），
+        // installSplashScreen() 内部注册一个 OnPreDrawListener：第一帧绘制前不解除 splash，
+        // 第一帧后自动切到 postSplashScreenTheme=Theme.Quantum。
+        // 不调的话 Android 12+ 系统会自行处理 splash 但不会保留 icon 动画。
+        installSplashScreen()
         super.onCreate(savedInstanceState)
         ApplicationContextHolder.init(this)
         enableEdgeToEdge()
@@ -52,7 +57,6 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-        // Start and bind to the music service
         Intent(this, MusicService::class.java).also { intent ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(intent)
@@ -65,6 +69,21 @@ class MainActivity : ComponentActivity() {
         setContent {
             AppWithFilePicker()
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        MusicService.isActivityVisible = true
+    }
+
+    override fun onStop() {
+        super.onStop()
+        MusicService.isActivityVisible = false
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        musicService?.handleNotificationIntent(intent)
     }
 
     override fun onDestroy() {

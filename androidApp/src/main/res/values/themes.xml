@@ -1,5 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
+    <!--
+        冷启动主题：用于 AndroidManifest 的 <activity android:theme>。
+        Theme.SplashScreen 让系统在第一个 activity frame 绘制前显示我们指定的
+        启动屏（icon + 背景色），避免 Material.Light 默认白色背景在 Compose
+        第一帧前出现"白屏闪一下"。postSplashScreenTheme 在 SplashScreen API
+        installSplashScreen() 触发时切换到真正的应用主题。
+    -->
+    <style name="Theme.Quantum.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/quantum_splash_bg</item>
+        <item name="windowSplashScreenAnimatedIcon">@mipmap/ic_launcher_foreground</item>
+        <item name="postSplashScreenTheme">@style/Theme.Quantum</item>
+    </style>
+
+    <!-- 真正运行期主题：Compose-only 项目用最轻量的 NoActionBar 即可 -->
     <style name="Theme.Quantum" parent="android:Theme.Material.Light.NoActionBar" />
 </resources>

@@ -34,6 +34,9 @@ private external fun audioPause(audio: JsAny)
 @JsFun("(audio, src) => { audio.src = src; }")
 private external fun audioSetSrc(audio: JsAny, src: String)
 
+@JsFun("(audio) => { audio.pause(); audio.removeAttribute('src'); audio.load(); }")
+private external fun audioClearSource(audio: JsAny)
+
 /**
  * 后台预加载音频:src 赋值 + load() 触发浏览器后台流式缓冲。
  * 不调 .play(),不触发 autoplay 拦截。readyState 提升到 HAVE_FUTURE_DATA 后,
@@ -54,6 +57,8 @@ private external fun jsDateNow(): Double
 class WasmJsAudioPlayer : AudioPlayer {
     private var audio: JsAny? = null
     private var currentUrl: String? = null
+    private var audioGeneration: Int = 0
+    private var playbackEnabled: Boolean = true
 
     private var isSwitchingTrack: Boolean = false
     private var switchingDeadline: Double = 0.0
@@ -97,6 +102,7 @@ class WasmJsAudioPlayer : AudioPlayer {
 
     /** 待播放 URL(首次 play 延后到 markUserGestureConsumed 后再响) */
     private var pendingPlayUrl: String? = null
+    private var shouldPlayWhenReady: Boolean = false
 
     override var onRemoteMusicStatus: ((com.xshe.quantum.model.MusicStatus) -> Unit)? = null
     override var onPrepared: (() -> Unit)? = null
@@ -125,11 +131,13 @@ class WasmJsAudioPlayer : AudioPlayer {
      * 之后所有 play() 都直接放行(本机已经在响,手势的"信任"已建立)。
      */
     override fun markUserGestureConsumed() {
+        if (!playbackEnabled) return
         if (userGestureConsumed) return
         userGestureConsumed = true
         val a = audio
         val url = pendingPlayUrl
         if (a != null && url != null) {
+            shouldPlayWhenReady = true
             audioPlayWithError(a) { err -> onError?.invoke("Play failed: $err") }
         }
         // 消费完即清空——pendingPlayUrl 只用于延后首播,一旦解锁就该让路,
@@ -160,12 +168,14 @@ class WasmJsAudioPlayer : AudioPlayer {
      * 重复调用:src 相同时不重置缓冲(浏览器行为);src 不同时重新 load 加载新流。
      */
     override fun prefetch(url: String) {
+        if (!playbackEnabled) return
         val a = audio ?: run {
             // 与 play() 首分支类似:首次 prefetch 时创建 audio 元素 + 注册 listeners,
             // 但不调 .play()。后续 userGestureConsumed 前的 play() 会把 url 当
             // 作 pendingPlayUrl 缓存,直到 markUserGestureConsumed 解锁。
             val newAudio = AudioConstructor(url)
-            registerListeners(newAudio, url)
+            val generation = ++audioGeneration
+            registerListeners(newAudio, url, generation)
             audio = newAudio
             currentUrl = url
             return
@@ -180,23 +190,28 @@ class WasmJsAudioPlayer : AudioPlayer {
     }
 
     override fun play(url: String) {
+        if (!playbackEnabled) return
         val a = audio ?: run {
             val newAudio = AudioConstructor(url)
-            registerListeners(newAudio, url)
+            val generation = ++audioGeneration
+            registerListeners(newAudio, url, generation)
             audio = newAudio
             currentUrl = url
             armSwitchGuard()
             if (userGestureConsumed) {
+                shouldPlayWhenReady = true
                 audioPlayWithError(newAudio) { err -> onError?.invoke("Play failed: $err") }
             } else {
                 // 首次 play 是 SSE 推送触发,浏览器 autoplay policy 会拒绝;
                 // 记录 pendingPlayUrl,等 markUserGestureConsumed() 后再响。
                 pendingPlayUrl = url
+                shouldPlayWhenReady = false
             }
             return
         }
 
         if (currentUrl == url) {
+            shouldPlayWhenReady = true
             if (isSwitchingTrack) return
             audioPlayWithError(a) { err -> onError?.invoke("Play failed: $err") }
             return
@@ -207,21 +222,23 @@ class WasmJsAudioPlayer : AudioPlayer {
 
         currentUrl = url
         armSwitchGuard()
+        shouldPlayWhenReady = userGestureConsumed
         // 清掉旧曲目的 pendingSeekTargetMs——它属于上一首歌的 currentTime 域，
         // 应用到新曲目（canplay 时）会跳到错误位置。新曲目自己的 seekTo 调用
         // 会重新置位。
         pendingSeekTargetMs = -1
         // 关键：先 pause 再换 src 再 load()，避免旧流 ended 事件误报双触发
-        audioPauseAndLoad(a)
-        audioSetSrc(a, url)
+        audioPause(a)
+        audioPrefetch(a, url)
         // 切歌时,userGestureConsumed 应该已经是 true(用户已经进过房间/点过歌),
         // canplay 监听器里的 a.play() 自然会成功。pendingPlayUrl 清掉避免
         // markUserGestureConsumed 误把上一首/刚切的歌重新触发。
         pendingPlayUrl = null
     }
 
-    private fun registerListeners(a: JsAny, url: String) {
+    private fun registerListeners(a: JsAny, url: String, generation: Int) {
         audioAddEventListener(a, "canplay") {
+            if (generation != audioGeneration) return@audioAddEventListener
             // 同步 bug 修复：原版用 `if (currentUrl != url) return@audioAddEventListener`
             // 跳过早先的 canplay,但 audio 元素**复用**——切歌是设 src + load() + 触发新
             // 一轮缓冲,canplay 触发的是**新 src** 的就绪事件,而 listener 闭包里的 url
@@ -243,25 +260,31 @@ class WasmJsAudioPlayer : AudioPlayer {
             // autoplay policy 还没解锁),不能直接 a.play()——会被拒绝并触发
             // onError 把 isPlaying 还原成 false。等 markUserGestureConsumed
             // 调过来后再响。pendingPlayUrl 已经在 play() 首分支里存了。
-            if (userGestureConsumed) {
+            if (shouldPlayWhenReady) {
+                if (!playbackEnabled) return@audioAddEventListener
                 audioPlayWithError(a) { err -> onError?.invoke("Play failed: $err") }
             }
             onPrepared?.invoke()
         }
         audioAddEventListener(a, "canplaythrough") { /* no-op, kept for compat */ }
         audioAddEventListener(a, "ended") {
+            if (generation != audioGeneration) return@audioAddEventListener
             isSwitchingTrack = false
+            shouldPlayWhenReady = false
             onCompletion?.invoke()
         }
         audioAddEventListener(a, "error") {
+            if (generation != audioGeneration) return@audioAddEventListener
             lastErrorTime = jsDateNow()
             isSwitchingTrack = false
+            shouldPlayWhenReady = false
             // 错误时清掉 pendingPlayUrl——该 URL 没法播,留着会让 markUserGestureConsumed
             // 触发一个不会响的 .play(),UI 会显示"已点击"但实际无声。
             pendingPlayUrl = null
             onError?.invoke("Audio playback error")
         }
         audioAddEventListener(a, "seeked") {
+            if (generation != audioGeneration) return@audioAddEventListener
             pendingSeekTargetMs = -1
         }
     }
@@ -272,6 +295,7 @@ class WasmJsAudioPlayer : AudioPlayer {
     }
 
     override fun pause() {
+        shouldPlayWhenReady = false
         audio?.let { audioPause(it) }
     }
 
@@ -281,7 +305,29 @@ class WasmJsAudioPlayer : AudioPlayer {
             audioSetCurrentTime(it, 0.0)
         }
         isSwitchingTrack = false
+        pendingSeekTargetMs = -1
         pendingPlayUrl = null
+        shouldPlayWhenReady = false
+    }
+
+    override fun stopAndClear() {
+        ++audioGeneration
+        audio?.let {
+            audioClearSource(it)
+        }
+        audio = null
+        currentUrl = null
+        isSwitchingTrack = false
+        pendingSeekTargetMs = -1
+        pendingPlayUrl = null
+        shouldPlayWhenReady = false
+    }
+
+    override fun setPlaybackEnabled(enabled: Boolean) {
+        playbackEnabled = enabled
+        if (!enabled) {
+            stopAndClear()
+        }
     }
 
     override fun seekTo(positionMs: Int) {
@@ -297,12 +343,7 @@ class WasmJsAudioPlayer : AudioPlayer {
     }
 
     override fun release() {
-        audio?.let { audioPause(it) }
-        audio = null
-        currentUrl = null
-        isSwitchingTrack = false
-        pendingSeekTargetMs = -1
-        pendingPlayUrl = null
+        stopAndClear()
         // 不重置 userGestureConsumed——释放是 ViewModel.onCleared 场景,之后不再用
     }
 }

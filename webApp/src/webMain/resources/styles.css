@@ -4,10 +4,14 @@ html, body {
     margin: 0;
     padding: 0;
     overflow: hidden;
-    background: #1a1a1a;
-    color: #e8e8e8;
+    /* 跟 Miuix light 主题背景一致；Compose 起来后 Scaffold 的
+       .background(MiuixTheme.colorScheme.background) 会接管整屏。 */
+    background: #FEF7FF;
+    color: #1F1F1F;
+    color-scheme: light;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
-        "Hiragino Sans GB", "Microsoft YaHei", Roboto, sans-serif;
+        "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC",
+        Roboto, sans-serif;
     -webkit-font-smoothing: antialiased;
     -webkit-tap-highlight-color: transparent;
 }
@@ -21,7 +25,8 @@ html, body {
     justify-content: center;
     gap: 16px;
     z-index: 9999;
-    background: #1a1a1a;
+    background: #FEF7FF;
+    color: #1F1F1F;
     transition: opacity 0.3s ease;
 }
 
@@ -33,14 +38,12 @@ html, body {
 #loading p {
     margin: 0;
     font-size: 14px;
-    color: #9a9a9a;
+    color: #65676E;
 }
 
-/* Hide Compose root until ready so it does not flash before fonts/style resolve. */
-.compose-app-root {
-    position: fixed;
-    inset: 0;
-}
+/* 加载层：由 index.html 里的 MutationObserver 在检测到 <canvas>(Compose 渲染目标)
+   出现时给 #loading 加上 .hidden，触发 opacity 渐隐。pointer-events:none 避免
+   残留 0.3s 渐隐期间挡住下方 UI 点击。*/
 
 /* Respect users who ask for reduced motion */
 @media (prefers-reduced-motion: reduce) {

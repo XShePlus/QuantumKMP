@@ -163,27 +163,27 @@ object QuantumApi {
 
     fun getStreamUrl(hostName: String, roomName: String, fileName: String): String {
         val url = formatUrl(hostName)
-        val encodedRoom = roomName.encodeURLParameter().replace("&", "%26")
-        val encodedFile = fileName.encodeURLParameter().replace("&", "%26")
+        val encodedRoom = roomName.encodeUrlPathSegment()
+        val encodedFile = fileName.encodeUrlPathSegment()
         return "$url/api/stream/$encodedRoom/$encodedFile"
     }
 
     fun getExampleStreamUrl(hostName: String, fileName: String): String {
         val url = formatUrl(hostName)
-        val encodedFile = fileName.encodeURLParameter().replace("&", "%26")
+        val encodedFile = fileName.encodeUrlPathSegment()
         return "$url/api/stream_example/$encodedFile"
     }
 
     fun getExampleCoverUrl(hostName: String, fileName: String): String {
         val url = formatUrl(hostName)
-        val encodedFile = fileName.encodeURLParameter().replace("&", "%26")
+        val encodedFile = fileName.encodeUrlPathSegment()
         return "$url/api/cover/example/$encodedFile"
     }
 
     fun getRoomCoverUrl(hostName: String, roomName: String, fileName: String): String {
         val url = formatUrl(hostName)
-        val encodedRoom = roomName.encodeURLParameter().replace("&", "%26")
-        val encodedFile = fileName.encodeURLParameter().replace("&", "%26")
+        val encodedRoom = roomName.encodeUrlPathSegment()
+        val encodedFile = fileName.encodeUrlPathSegment()
         return "$url/api/cover/$encodedRoom/$encodedFile"
     }
 
@@ -217,3 +217,30 @@ class RoomFullException : Exception("Room is full")
 class WrongPasswordException : Exception("Wrong password")
 
 expect fun currentTimeMillis(): Long
+
+private const val URL_HEX = "0123456789ABCDEF"
+
+private fun String.encodeUrlPathSegment(): String {
+    val bytes = encodeToByteArray()
+    val result = StringBuilder(bytes.size)
+    for (byte in bytes) {
+        val value = byte.toInt() and 0xFF
+        if (value.isUnreservedUrlByte()) {
+            result.append(value.toChar())
+        } else {
+            result.append('%')
+            result.append(URL_HEX[value ushr 4])
+            result.append(URL_HEX[value and 0x0F])
+        }
+    }
+    return result.toString()
+}
+
+private fun Int.isUnreservedUrlByte(): Boolean =
+    this in 'A'.code..'Z'.code ||
+        this in 'a'.code..'z'.code ||
+        this in '0'.code..'9'.code ||
+        this == '-'.code ||
+        this == '.'.code ||
+        this == '_'.code ||
+        this == '~'.code

@@ -7,4 +7,9 @@
     <color name="teal_700">#FF018786</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
+    <!--
+        启动屏背景色：与 Compose 主题的浅色背景对齐 (#FEF7FF)，
+        让 splash → 第一帧之间没有"白→浅紫"颜色跳变。
+    -->
+    <color name="quantum_splash_bg">#FEF7FF</color>
 </resources>

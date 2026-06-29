@@ -36,6 +36,15 @@ fun App(modifier: Modifier = Modifier) {
             }
         }
 
+        // 把当前房间同步到后端 MusicService：Service onCreate 会从 prefs 恢复，
+        // 若 prefs 是上一次会话残留，就会 SSE 连到旧房间 / 灵动岛显示旧房间名。
+        // 观察 roomName / savedHost / userName，任一变化即重新同步。
+        LaunchedEffect(vm.roomName, vm.savedHost, vm.userName) {
+            if (vm.roomName.isNotBlank() && vm.savedHost.isNotBlank() && vm.userName.isNotBlank()) {
+                vm.audioPlayer?.syncRoom(vm.savedHost, vm.roomName, vm.userName)
+            }
+        }
+
         LaunchedEffect(vm) {
             launch {
                 vm.toastMessages.collect { message ->
