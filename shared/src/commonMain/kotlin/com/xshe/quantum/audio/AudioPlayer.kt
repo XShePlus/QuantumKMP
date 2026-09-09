@@ -26,6 +26,12 @@ interface AudioPlayer {
      */
     fun setPlaybackEnabled(enabled: Boolean) {}
 
+    /**
+     * 暂时禁止背景音乐启动，但保留当前媒体与位置。Android Service 用它把语音打断
+     * 意图带过异步 prepare；其他平台由 ViewModel 守卫 SSE，默认无需额外处理。
+     */
+    fun setTemporarilyInterrupted(interrupted: Boolean) {}
+
     fun seekTo(positionMs: Int)
     fun release()
 
@@ -48,6 +54,12 @@ interface AudioPlayer {
      * Service 不可用时（冷启动）应为空操作。
      */
     fun syncRoom(host: String, room: String, user: String) {}
+
+    /** Keep platform-native controls aligned with the room's shared playback queue. */
+    fun syncPlaylist(
+        playlist: List<com.xshe.quantum.model.PlaylistEntry>,
+        playbackMode: com.xshe.quantum.model.PlaybackMode
+    ) {}
 
     /**
      * 平台是否原生负责音乐同步（有独立的后台 Service 处理 SSE 和 MediaPlayer）。
@@ -86,6 +98,18 @@ interface AudioPlayer {
      * Desktop：始终 false —— mp3spi 没有异步缓冲概念,不需要此守卫。
      */
     fun shouldSuppressSync(): Boolean = false
+
+    /**
+     * 恢复当前曲目的本地播放（不重新 prepare，不切歌）。
+     * 用于语音消息/录音打断音乐后的快速恢复：
+     * - Android：调 MediaPlayer.start() + 通知服务器 isPlaying=true（MusicService.playPlayback）。
+     * - WasmJs：直接调 HTML5 Audio.play()，不重新 load，不经过服务器。
+     * - Desktop(JVM)：恢复当前 Clip，不重新下载音频。
+     *
+     * 注意：ViewModel.resumeMusicAfterVoice 会在 getMusicStatus 失败时调用本方法作为
+     * 降级路径，因此非 Android 实现不应假设服务器会主动推送恢复事件。
+     */
+    fun resumePlayback() {}
 
     /** 服务端 SSE 推送音乐状态时回调（Android: MusicService SSE → ViewModel UI） */
     var onRemoteMusicStatus: ((com.xshe.quantum.model.MusicStatus) -> Unit)?

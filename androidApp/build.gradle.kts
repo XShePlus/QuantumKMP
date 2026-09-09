@@ -14,6 +14,9 @@ kotlin {
     }
 }
 
+// 应用版本名，defaultConfig 与 APK 重命名共用一个来源。
+val appVersionName = "V2.6.1"
+
 dependencies {
     implementation(projects.shared)
 
@@ -67,8 +70,8 @@ android {
         applicationId = "com.xshe.quantum"
         minSdk = 35
         targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 260
-        versionName = "V2.6.0"
+        versionCode = 261
+        versionName = appVersionName
     }
     packaging {
         resources {
@@ -92,5 +95,19 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
+    }
+}
+
+// 输出 APK 命名为 Quantum_Android_<versionName>.apk（如 Quantum_Android_V2.6.1.apk）。
+// AGP 9 默认 android.newDsl=true，注销了 legacy AppExtension（含 applicationVariants），
+// 只剩新的 Variant API。故走 androidComponents.onVariants；公开的 VariantOutput 不暴露
+// 文件名，运行期实现 VariantOutputImpl 才有 outputFileName: Property<String>。用 as? 安全
+// 转型：万一 AGP 10 改了内部实现，重命名静默失效而不至于让整个构建崩溃。
+androidComponents {
+    onVariants { variant ->
+        variant.outputs.forEach { output ->
+            (output as? com.android.build.api.variant.impl.VariantOutputImpl)
+                ?.outputFileName?.set("Quantum_Android_$appVersionName.apk")
+        }
     }
 }

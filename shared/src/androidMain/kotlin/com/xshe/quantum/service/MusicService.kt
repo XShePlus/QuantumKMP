@@ -30,6 +30,8 @@ import com.xshe.quantum.ApplicationContextHolder
 import com.xshe.quantum.api.QuantumApi
 import com.xshe.quantum.audio.ExoPlayerWrapper
 import com.xshe.quantum.model.MusicStatus
+import com.xshe.quantum.model.PlaybackMode
+import com.xshe.quantum.model.PlaylistEntry
 import com.xshe.quantum.shared.R
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.Json
@@ -37,6 +39,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -135,8 +138,10 @@ class MusicService : Service() {
     private var lastManualActionTime: Long = 0L
     private val MANUAL_COOLDOWN = 3000L
 
-    var playList: List<String> = emptyList()
-    var playListIsExample: Boolean = false
+    var playList: List<PlaylistEntry> = emptyList()
+        private set
+    var playbackMode: PlaybackMode = PlaybackMode.SEQUENTIAL
+        private set
 
     @Volatile
     var isSwitchingTrack: Boolean = false
@@ -150,6 +155,36 @@ class MusicService : Service() {
     private var pendingLocalSeekTrack: String = ""
     private var pendingLocalSeekIsExample: Boolean = false
     private var pendingPlaybackPaused: Boolean? = null
+    private var playbackInterrupted: Boolean = false
+
+    /**
+     * 冷启动自动播放抑制。
+     *
+     * bug 修复：登录后概率性自动播放上次退出时的音乐。冷启动时 onCreate 从 prefs 恢复
+     * 上次房间并 startSSE，服务端初始 music_status 若为「playing」，applyMusicStatusInternal
+     * 会 seekTo+start 自动开播——但此时 UI 侧 ViewModel 是全新的、用户根本没进任何房间
+     * (isCanSelected=true)。Web 端没有后台服务，只有用户显式进房后才跟随播放，行为不一致。
+     *
+     * 置 true 时：SSE/兜底同步仍会「预 prepare」曲目（点 ▶ 秒开），但**不 auto-start**，
+     * 等价于把远端「playing」当「paused」处理。任何显式用户意图
+     * （进房 setHasJoinedRoom(true) / 点播放 / 通知栏播放 / seek）都会清除它，恢复跨端跟随。
+     */
+    @Volatile
+    private var suppressAutoResume: Boolean = false
+
+    /**
+     * 「可疑零点」守卫状态 —— 与 Web 端 [QuantumViewModel.shouldIgnoreSuspectZeroMusicStatus]
+     * 对齐。混合房间里服务端偶发把同一曲目的 current_music_time 短暂回退到 0
+     * （某客户端刚进房尚未上报 / 竞态覆盖），若本机正在播且已过 3s，
+     * applyMusicStatusInternal 的同曲目分支会据此 seekTo(0)，把正在听的歌拽回开头。
+     * 记录最近一次「非零」状态，用来识别并忽略这种可疑回退。
+     */
+    private var lastNonZeroStatusTrack = ""
+    private var lastNonZeroStatusIsExample = false
+    private var lastNonZeroStatusTimeSec = 0
+    private var lastNonZeroStatusWallTime = 0L
+    private var lastAcceptedStatusUpdateTime = 0L
+    private val SUSPECT_ZERO_STATUS_WINDOW_MS = 5_000L
 
     @Volatile
     private var lastApplyMusicStatusTime = 0L
@@ -436,7 +471,6 @@ class MusicService : Service() {
             "quantum:MusicSyncWakeLock"
         ).apply {
             setReferenceCounted(false)
-            acquire(12 * 60 * 60 * 1000L)
         }
 
         // 异步读取 prefs 后决定是否恢复房间
@@ -453,9 +487,13 @@ class MusicService : Service() {
                 userName = restoredUser
                 if (hostName.isNotBlank() && roomName.isNotBlank() && roomName != "null") {
                     hasJoinedRoom = true
+                    // bug 修复：冷启动恢复的房间不得自动开播上次退出时的音乐。
+                    // 抑制自动 resume——曲目仍会预 prepare（点 ▶ 秒开），但等用户显式操作
+                    // (进房 / 点播放 / 通知栏) 才真正出声。见 [[suppressAutoResume]]。
+                    suppressAutoResume = true
                     sseStopped = false
                     sseHandler.postDelayed({ startSSE() }, 500L)
-                    Log.d("MusicService", "SSE restored: room=$roomName host=$hostName")
+                    Log.d("MusicService", "SSE restored (auto-resume suppressed): room=$roomName host=$hostName")
                     startProgressSync()
                     // 预热由 ExoPlayer 在 applyMusicStatusInternal 中完成
                     // (Step 3):SSE 推送首个 music_status 时 setDataSource + prepare,
@@ -626,7 +664,7 @@ class MusicService : Service() {
 
         val encodedRoom = android.net.Uri.encode(roomName)
         val encodedUser = android.net.Uri.encode(userName)
-        val baseUrl = if (hostName.startsWith("http")) hostName else "https://$hostName"
+        val baseUrl = QuantumApi.formatUrl(hostName)
         val url = "$baseUrl/api/sse?room=$encodedRoom&user=$encodedUser"
 
         val request = okhttp3.Request.Builder().url(url).get().build()
@@ -767,10 +805,30 @@ class MusicService : Service() {
             sseCall?.cancel()
             sseCall = null
             stopProgressSync()
+            resetSuspectZeroGuard()
         }
     }
 
+    /** 退房时清空可疑零点守卫状态，避免旧房间进度参照污染下一个房间的判定。 */
+    private fun resetSuspectZeroGuard() {
+        lastNonZeroStatusTrack = ""
+        lastNonZeroStatusIsExample = false
+        lastNonZeroStatusTimeSec = 0
+        lastNonZeroStatusWallTime = 0L
+        lastAcceptedStatusUpdateTime = 0L
+    }
+
+    /**
+     * 清除冷启动自动播放抑制。任何显式用户意图都调用它，之后恢复正常跨端跟随。
+     * 见 [[suppressAutoResume]]。
+     */
+    private fun clearAutoResumeSuppression() {
+        suppressAutoResume = false
+    }
+
     fun setHasJoinedRoom(joined: Boolean) {
+        // 用户显式进房是明确意图——解除冷启动自动播放抑制。
+        if (joined) clearAutoResumeSuppression()
         hasJoinedRoom = joined
         if (joined && hostName.isNotBlank() && roomName.isNotBlank() && sseCall == null) {
             sseStopped = false
@@ -787,6 +845,11 @@ class MusicService : Service() {
 
     fun getHostName(): String = hostName
     fun getRoomName(): String = roomName
+
+    fun setPlaylistState(playlist: List<PlaylistEntry>, mode: PlaybackMode) {
+        playList = playlist
+        playbackMode = mode
+    }
 
     // =========================================================================
     // Audio session 预热(已删除)
@@ -816,17 +879,35 @@ class MusicService : Service() {
     // =========================================================================
 
     fun playNext() {
-        if (playList.isEmpty() || currentPlayingTrack.isBlank()) return
-        val index = playList.indexOf(currentPlayingTrack)
-        if (index == -1 || index >= playList.size - 1) return
-        playTrack(playList[index + 1], playListIsExample)
+        advanceSharedPlaylist("next")
     }
 
     fun playPrevious() {
-        if (playList.isEmpty() || currentPlayingTrack.isBlank()) return
-        val index = playList.indexOf(currentPlayingTrack)
-        if (index == -1 || index <= 0) return
-        playTrack(playList[index - 1], playListIsExample)
+        advanceSharedPlaylist("previous")
+    }
+
+    private fun advanceSharedPlaylist(action: String) {
+        if (hostName.isBlank() || roomName.isBlank() || currentPlayingTrack.isBlank()) return
+        val expectedTrack = currentPlayingTrack
+        val expectedExample = isPlayingExample
+        ioScope.launch {
+            QuantumApi.advancePlaylist(
+                hostName,
+                roomName,
+                userName,
+                action,
+                expectedTrack,
+                expectedExample
+            ).onSuccess { status ->
+                withContext(Dispatchers.Main) {
+                    lastManualActionTime = 0L
+                    lastApplyMusicStatusTime = 0L
+                    applyMusicStatus(status)
+                }
+            }.onFailure { error ->
+                Log.e("MusicService", "Advance playlist failed: ${error.message}")
+            }
+        }
     }
 
     fun togglePlayPause(): Boolean {
@@ -844,9 +925,9 @@ class MusicService : Service() {
         lastPlayJob = playerScope.launch {
             prev?.cancelAndJoin()
             try {
-                // 等待 native prepareAsync 完成，避免 reset() 撞上 Preparing 状态 (-38)
-                // 加超时防止死锁：若上一次 prepare 因异常未 complete/cancel，15s 后强行继续
-                withTimeoutOrNull(15_000L) { prepareJob?.join() }
+                // ExoPlayer 修复：不再 join，直接 cancel。
+                // ExoPlayer stop()+clearMediaItems() 在任意状态安全，无 MediaPlayer -38 问题。
+                prepareJob?.cancel()
                 prepareJob = null
                 mediaPlayer?.let { player ->
                     // 用 safeIsPlaying 探测，避免在 Error/过渡态上读 isPlaying 触发 -38
@@ -868,6 +949,9 @@ class MusicService : Service() {
 
     fun playPlayback(): Boolean {
         if (currentPlayingTrack.isBlank()) return false
+        if (playbackInterrupted) return false
+        // 用户显式点播放（UI 或通知栏）——解除冷启动自动播放抑制。
+        clearAutoResumeSuppression()
         lastManualActionTime = System.currentTimeMillis()
         setPendingPlaybackPaused(false)
 
@@ -901,6 +985,51 @@ class MusicService : Service() {
             Log.w("MusicService", "playPlayback exception: ${e.message}")
             false
         }
+    }
+
+    /**
+     * 语音消息结束后恢复播放——与 playPlayback() 相同，但**不**刷新 lastManualActionTime，
+     * 避免触发3s 手动操作冷却，使同伴在语音结束后的 SSE pause/seek 事件能正常生效。
+     */
+    fun resumePlaybackAfterVoice(): Boolean {
+        if (currentPlayingTrack.isBlank()) return false
+        if (playbackInterrupted) return false
+        // 排在正在进行的远端切歌之后，确保本次 pending=false 是 prepared 前的最后意图。
+        // 若直接同步执行，切歌协程稍后写入 sPause=true 会再次覆盖恢复请求。
+        val previous = lastPlayJob
+        lastPlayJob = playerScope.launch {
+            previous?.join()
+            if (playbackInterrupted) return@launch
+            setPendingPlaybackPaused(false)
+            if (!canReadMediaPlayer()) {
+                updateMusicStatusToServer(
+                    isPause = false,
+                    time = currentBestPositionSec(),
+                    musicName = currentPlayingTrack,
+                    isExample = isPlayingExample
+                )
+                forceUpdateNotification(true)
+                return@launch
+            }
+            val player = mediaPlayer ?: return@launch
+            try {
+                if (!safeIsPlaying()) player.start()
+                rememberMediaSessionProgress(
+                    safeCurrentPositionMs(),
+                    safeDurationMs().coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                )
+                updateMusicStatusToServer(
+                    isPause = false,
+                    time = currentBestPositionSec(),
+                    musicName = currentPlayingTrack,
+                    isExample = isPlayingExample
+                )
+                forceUpdateNotification(true)
+            } catch (e: Exception) {
+                Log.w("MusicService", "resumePlaybackAfterVoice exception: ${e.message}")
+            }
+        }
+        return true
     }
 
     fun pausePlayback(): Boolean {
@@ -940,8 +1069,15 @@ class MusicService : Service() {
         return false
     }
 
+    fun setPlaybackInterrupted(interrupted: Boolean) {
+        playbackInterrupted = interrupted
+        if (interrupted) setPendingPlaybackPaused(true)
+    }
+
     fun seekTo(positionMs: Int) {
         if (currentPlayingTrack.isBlank()) return
+        // 用户显式拖动进度条——解除冷启动自动播放抑制。
+        clearAutoResumeSuppression()
         val targetMs = positionMs.coerceAtLeast(0)
         val wasPlaying = isEffectivelyPlaying()
         lastManualActionTime = System.currentTimeMillis()
@@ -991,8 +1127,10 @@ class MusicService : Service() {
         isExample: Boolean,
         callback: ((Boolean) -> Unit)?
     ) {
+        // 用户显式选歌——解除冷启动自动播放抑制。
+        clearAutoResumeSuppression()
         lastManualActionTime = System.currentTimeMillis()
-        setPendingPlaybackPaused(false)
+        setPendingPlaybackPaused(playbackInterrupted)
 
         val playUrl = if (isExample) {
             QuantumApi.getExampleStreamUrl(hostName, fileName)
@@ -1016,8 +1154,8 @@ class MusicService : Service() {
             // getCurrentPosition 在 Prepared/Started/Paused/Stopped 才合法；
             // 关键：safeCurrentPositionMs() 走 canReadMediaPlayer() 守卫——不在
             // Error / 过渡态 (reset+prepareAsync 进行中) 上调用，否则会再触发 -38。
-            // 注意：doPlayTrack 开头会 withTimeoutOrNull(15s) { prepareJob?.join() }，
-            // 保证 reset() 不会撞上正在进行的 native prepareAsync，无需此处额外防重入。
+            // 注意：doPlayTrack 开头会 prepareJob?.cancel() 后立即 reset()，
+            // ExoPlayer 无 MediaPlayer -38 问题，cancel 即可，无需此处额外防重入。
             val isPrepared = canReadMediaPlayer() && safeCurrentPositionMs() >= 0
             if (!isPrepared) {
                 // 过渡态（prepareAsync 进行中）：不创建竞争协程，让已有的
@@ -1092,9 +1230,12 @@ class MusicService : Service() {
             return
         }
 
-        // 10s 超时
+        // 25s 超时。首播延迟诊断发现：弱网下 prepareAsync→STATE_READY 可达 ~13.7s，
+        // 原 10s 会在音频实际就绪前把本次播放判失败(onError→ViewModel 重置 isPlaying/track)，
+        // 之后 STATE_READY 才姗姗来迟，产生「点了没反应、状态还被清空」的最差体感。
+        // 放宽到 25s：真正的网络故障仍会超时，但慢速成功加载不再被误杀。
         val timeoutJob = playerScope.launch {
-            delay(10_000L)
+            delay(25_000L)
             if (currentPlayingTrack == fileName && isSwitchingTrack) {
                 Log.e("MusicService", "Prepare timeout: $fileName")
                 isSwitchingTrack = false
@@ -1117,7 +1258,12 @@ class MusicService : Service() {
 
         try {
             if (playerEverPrepared) {
-                withTimeoutOrNull(15_000L) { prepareJob?.join() }
+                // ExoPlayer 修复：旧版 withTimeoutOrNull(15s) { prepareJob?.join() } 是为
+                // MediaPlayer -38 设计的——reset() 撞上 native Preparing 状态会崩溃，必须等
+                // prepareAsync 完成。ExoPlayer 不存在此问题：stop()+clearMediaItems() 在任意
+                // 状态（包括 BUFFERING）均安全，无需等待。直接 cancel 即可，消除最长 15s 的
+                // 额外延迟。
+                prepareJob?.cancel()
                 prepareJob = null
 
                 // 性能修复：原 release()+new MediaPlayer() 路径在弱网切歌时
@@ -1166,7 +1312,7 @@ class MusicService : Service() {
                 playerEverPrepared = true
                 val targetMs = consumePendingSeek(0)
                 if (targetMs > 0) mediaPlayer?.seekTo(targetMs)
-                val paused = consumePendingPlaybackPaused(false)
+                val paused = consumePendingPlaybackPaused(playbackInterrupted)
                 if (!paused) mediaPlayer?.start()
                 val durationMs = safeDurationMs().coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
                 rememberMediaSessionProgress(targetMs, durationMs)
@@ -1213,7 +1359,7 @@ class MusicService : Service() {
                     lastReportedPositionSec = -1
                     updateNotification(false)
                     onTrackCompletedCallback?.invoke(currentPlayingTrack)
-                    servicePlayer.onCompletion?.invoke()
+                    advanceSharedPlaylist("completed")
                 }
             }
 
@@ -1237,47 +1383,111 @@ class MusicService : Service() {
     // =========================================================================
 
     fun applyMusicStatus(json: JsonObject) {
-        val sPause = json["is_music_pause"]?.jsonPrimitive?.booleanOrNull ?: true
-        val sTime = json["current_music_time"]?.jsonPrimitive?.intOrNull ?: 0
-        val sMusic = json["current_music"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val sExampleMode = json["is_playing_example"]?.jsonPrimitive?.booleanOrNull ?: false
-        val sUpdateTime = json["update_time"]?.jsonPrimitive?.longOrNull ?: 0L
-        val applied = applyMusicStatusInternal(sPause, sTime, sMusic, sExampleMode)
-        if (applied) {
-            servicePlayer.onRemoteMusicStatus?.invoke(
-                MusicStatus(
-                    is_music_pause = sPause,
-                    current_music_time = sTime,
-                    current_music = sMusic,
-                    is_playing_example = sExampleMode,
-                    update_time = sUpdateTime
-                )
+        val status = runCatching {
+            this.json.decodeFromJsonElement<MusicStatus>(json)
+        }.getOrElse {
+            MusicStatus(
+                is_music_pause = json["is_music_pause"]?.jsonPrimitive?.booleanOrNull ?: true,
+                current_music_time = json["current_music_time"]?.jsonPrimitive?.intOrNull ?: 0,
+                current_music = json["current_music"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                is_playing_example = json["is_playing_example"]?.jsonPrimitive?.booleanOrNull ?: false,
+                update_time = json["update_time"]?.jsonPrimitive?.longOrNull ?: 0L
             )
         }
-    }
-
-    fun applyMusicStatus(status: MusicStatus) {
+        setPlaylistState(status.playlist, status.playback_mode)
         val applied = applyMusicStatusInternal(
-            sPause = status.is_music_pause,
-            sTime = status.current_music_time,
-            sMusic = status.current_music,
-            sExampleMode = status.is_playing_example
+            status.is_music_pause,
+            status.current_music_time,
+            status.current_music,
+            status.is_playing_example,
+            status.update_time
         )
         if (applied) {
             servicePlayer.onRemoteMusicStatus?.invoke(status)
         }
     }
 
+    fun applyMusicStatus(status: MusicStatus) {
+        setPlaylistState(status.playlist, status.playback_mode)
+        val applied = applyMusicStatusInternal(
+            sPause = status.is_music_pause,
+            sTime = status.current_music_time,
+            sMusic = status.current_music,
+            sExampleMode = status.is_playing_example,
+            sUpdateTime = status.update_time
+        )
+        if (applied) {
+            servicePlayer.onRemoteMusicStatus?.invoke(status)
+        }
+    }
+
+    /**
+     * 记录「已见」的状态。任何非零时间戳都刷新可疑零点守卫的参照，
+     * 与 Web [QuantumViewModel.rememberSeenMusicStatus] 对齐。
+     */
+    private fun rememberSeenStatus(
+        sMusic: String, sExampleMode: Boolean, sTime: Int, sUpdateTime: Long, now: Long
+    ) {
+        if (sUpdateTime > 0) {
+            lastAcceptedStatusUpdateTime = maxOf(lastAcceptedStatusUpdateTime, sUpdateTime)
+        }
+        if (sTime > 0) {
+            lastNonZeroStatusTrack = sMusic
+            lastNonZeroStatusIsExample = sExampleMode
+            lastNonZeroStatusTimeSec = sTime
+            lastNonZeroStatusWallTime = now
+        }
+    }
+
+    /**
+     * 判断本次推送是否为「可疑零点」——同曲目、正在播放、时间戳=0，但本机确实
+     * 已经播到 3s 之后，且不久前刚见过该曲目的非零进度。这种回退通常是服务端
+     * 竞态（新进房成员的初始状态覆盖），不该据此把正在听的歌拽回开头。
+     * 逻辑与 Web [QuantumViewModel.shouldIgnoreSuspectZeroMusicStatus] 一致。
+     */
+    private fun isSuspectZeroStatus(
+        sPause: Boolean, sTime: Int, sMusic: String, sExampleMode: Boolean,
+        sUpdateTime: Long, trackChanged: Boolean, now: Long, previousAcceptedUpdateTime: Long
+    ): Boolean {
+        if (trackChanged || sPause || sTime != 0) return false
+        if (lastNonZeroStatusTrack != sMusic || lastNonZeroStatusIsExample != sExampleMode) return false
+        if (lastNonZeroStatusTimeSec <= 3) return false
+        if (now - lastNonZeroStatusWallTime > SUSPECT_ZERO_STATUS_WINDOW_MS) return false
+        // 只在本机确实已播过 3s 时才拦截——本机若也在 0 附近，说明真的该在开头。
+        if (currentBestPositionMs() / 1000 <= 3) return false
+
+        val updateDelta = if (sUpdateTime > 0 && previousAcceptedUpdateTime > 0) {
+            sUpdateTime - previousAcceptedUpdateTime
+        } else {
+            0L
+        }
+        return sUpdateTime == 0L || updateDelta in 0L..1_500L
+    }
+
     /** @return true 如果状态被实际应用（未被节流/冷却/守卫拦截） */
     private fun applyMusicStatusInternal(
-        sPause: Boolean, sTime: Int, sMusic: String, sExampleMode: Boolean
+        sPause: Boolean, sTime: Int, sMusic: String, sExampleMode: Boolean, sUpdateTime: Long = 0L
     ): Boolean {
         if (sMusic.isBlank()) return false
-        if (isSwitchingTrack) return false
         if (!hasJoinedRoom) return false
 
         val trackChanged = sMusic != currentPlayingTrack || sExampleMode != isPlayingExample
         val now = System.currentTimeMillis()
+
+        // 「可疑零点」守卫（与 Web [QuantumViewModel.shouldIgnoreSuspectZeroMusicStatus] 对齐）：
+        // 先判断本次推送是否为可疑的「同曲目 + 正在播放 + 时间戳=0」回退，再把本次
+        // 「已见」状态记入历史（无论后续守卫是否拦截，都要更新，守卫才有可信参照），
+        // 最后忽略可疑回退。放在所有节流/冷却守卫之前，与 Web 顺序一致。
+        val previousAcceptedUpdateTime = lastAcceptedStatusUpdateTime
+        val ignoreSuspectZero = isSuspectZeroStatus(
+            sPause, sTime, sMusic, sExampleMode, sUpdateTime, trackChanged, now, previousAcceptedUpdateTime
+        )
+        rememberSeenStatus(sMusic, sExampleMode, sTime, sUpdateTime, now)
+        if (ignoreSuspectZero) return false
+
+        // 当前曲目的重复状态等准备完成后再处理；不同曲目必须允许抢占正在进行的
+        // prepare，否则快速 A -> B 切歌会永久丢掉 B，只能等下一次完整状态刷新。
+        if (isSwitchingTrack && !trackChanged) return false
 
         // 同步 bug 修复：原顺序是「先校 MANUAL_COOLDOWN(3s) 再判 trackChanged」——
         // 房间内 A 在 t=0 切歌 X(本机 cooldown 启动),B 在 t=200ms 切歌 Y,服务端的 push
@@ -1302,11 +1512,6 @@ class MusicService : Service() {
             val player = mediaPlayer ?: return@launch
 
             if (trackChanged) {
-                // 双保险:playerScope 排队期间 lastManualActionTime 可能再次被刷新
-                // (用户在切歌处理中又拖动了一下进度条)。即便进了切歌分支也再校一次,
-                // 否则 cooldown 期间被本机手动操作把 SSE 切歌请求再次覆盖。
-                if (System.currentTimeMillis() - lastManualActionTime < MANUAL_COOLDOWN) return@launch
-
                 // 预 prepare(首播延迟优化 Step 3):
                 // SSE 推送 trackChanged → 立即 setDataSource + prepareAsync,
                 // 不等用户点 ▶。ExoPlayer 在 STATE_READY 时已完成 HTTP Range
@@ -1324,7 +1529,8 @@ class MusicService : Service() {
                 isPlayingExample = sExampleMode
                 isSwitchingTrack = true
                 resetMediaSessionProgress(sTime * 1000)
-                setPendingPlaybackPaused(sPause)
+                // suppressAutoResume：冷启动恢复期把远端「playing」当「paused」，只 prepare 不 start。
+                setPendingPlaybackPaused(sPause || playbackInterrupted || suppressAutoResume)
 
                 loadAlbumArtAsync(sMusic, sExampleMode)
 
@@ -1336,7 +1542,9 @@ class MusicService : Service() {
 
                 try {
                     if (playerEverPrepared) {
-                        withTimeoutOrNull(5_000L) { prepareJob?.join() }
+                        // ExoPlayer 修复（同 doPlayTrack）：不再 join，直接 cancel。
+                        // ExoPlayer stop()+clearMediaItems() 在 BUFFERING 等任意状态安全，
+                        // 无需等待 prepareJob 完成。
                         prepareJob?.cancel()
                         prepareJob = null
 
@@ -1359,14 +1567,15 @@ class MusicService : Service() {
                     val statusJob = Job()
                     prepareJob = statusJob
 
-                    // 15s 超时：防止 prepareAsync 因网络/服务端问题永久卡住，
+                    // 25s 超时：防止 prepareAsync 因网络/服务端问题永久卡住，
                     // 导致 isSwitchingTrack / mediaPlayerInTransientState 无法清除，
                     // 阻塞 ViewModel 和 MusicService SSE 的所有后续同步。
+                    // 与 doPlayTrack 一致放宽到 25s：弱网 ~13.7s 的慢速成功加载不再被误杀。
                     // 同步 bug 修复：超时必须回滚 ViewModel 的 isPlaying / currentPlayingTrack
                     // 状态——否则 Web→Android 路径下,applyMusicStatus 已通过 onRemoteMusicStatus
                     // 把 UI 置为"播放中",但 MediaPlayer 实际卡死在 Preparing,UI 永远不还原。
                     val statusTimeoutJob = playerScope.launch {
-                        delay(15_000L)
+                        delay(25_000L)
                         if (isSwitchingTrack && currentPlayingTrack == sMusic) {
                             Log.e("MusicService", "applyMusicStatus prepare timeout: $sMusic")
                             statusJob.cancel()
@@ -1391,7 +1600,8 @@ class MusicService : Service() {
                         playerEverPrepared = true
                         val targetMs = consumePendingSeek(sTime * 1000)
                         if (targetMs > 0) mediaPlayer?.seekTo(targetMs)
-                        val paused = consumePendingPlaybackPaused(sPause)
+                        // suppressAutoResume：冷启动恢复期已 prepare 到位（点 ▶ 秒开），但不 auto-start。
+                        val paused = consumePendingPlaybackPaused(sPause || playbackInterrupted || suppressAutoResume)
                         if (!paused) mediaPlayer?.start()
                         val durationMs = safeDurationMs().coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
                         rememberMediaSessionProgress(targetMs, durationMs)
@@ -1427,7 +1637,7 @@ class MusicService : Service() {
                             lastReportedPositionSec = -1
                             updateNotification(false)
                             onTrackCompletedCallback?.invoke(currentPlayingTrack)
-                            servicePlayer.onCompletion?.invoke()
+                            advanceSharedPlaylist("completed")
                         }
                     }
                     player.prepareAsync()
@@ -1457,16 +1667,27 @@ class MusicService : Service() {
                 val durationMs = safeDurationMs().toInt()
                 val positionMs = safeCurrentPositionMs()
                 val isCompleted = !safeIsPlaying() && durationMs > 0 && positionMs >= durationMs - 500
-                if (isCompleted) return@launch
+                val shouldRestartCompletedTrack = isCompleted && !sPause && sTime == 0
+                if (isCompleted && !shouldRestartCompletedTrack) return@launch
 
                 withContext(Dispatchers.Main) {
                     if (mediaPlayerInError || mediaPlayerInTransientState || !playerEverPrepared) return@withContext
-                    if (!sPause != safeIsPlaying()) {
-                        if (sPause) player.pause() else player.start()
-                        updateNotification(!sPause)
+                    // suppressAutoResume：冷启动恢复期，同曲目的远端「playing」也当「paused」，不自动开播。
+                    val effectivelyPaused = sPause || playbackInterrupted || suppressAutoResume
+                    if (shouldRestartCompletedTrack) {
+                        player.seekTo(0)
+                        rememberMediaSessionProgress(0, durationMs)
+                        if (!effectivelyPaused) player.start()
+                        updateNotification(!effectivelyPaused)
+                        updateMediaSession(!effectivelyPaused, force = true)
+                        return@withContext
+                    }
+                    if (!effectivelyPaused != safeIsPlaying()) {
+                        if (effectivelyPaused) player.pause() else player.start()
+                        updateNotification(!effectivelyPaused)
                     }
                     val localSec = safeCurrentPositionMs() / 1000
-                    if (sPause) {
+                    if (effectivelyPaused) {
                         if (abs(localSec - sTime) > 2) {
                             player.seekTo(sTime * 1000)
                             rememberMediaSessionProgress(sTime * 1000, durationMs)
@@ -1670,6 +1891,7 @@ class MusicService : Service() {
     }
 
     private fun forceUpdateNotification(isPlaying: Boolean) {
+        updatePlaybackWakeLock(isPlaying)
         val nm = getSystemService(NotificationManager::class.java)
         nm?.cancel(NOTIFICATION_ID)
         updateMediaSession(isPlaying, force = true)
@@ -1698,9 +1920,20 @@ class MusicService : Service() {
     // =========================================================================
 
     internal fun updateNotification(isPlaying: Boolean) {
+        updatePlaybackWakeLock(isPlaying)
         updateMediaSession(isPlaying)
         val nm = getSystemService(NotificationManager::class.java)
         nm?.notify(NOTIFICATION_ID, createNotification(isPlaying))
+    }
+
+    /** Keep the CPU awake only while audio is expected to be playing. */
+    private fun updatePlaybackWakeLock(isPlaying: Boolean) {
+        val lock = wakeLock ?: return
+        if (isPlaying) {
+            if (!lock.isHeld) lock.acquire()
+        } else if (lock.isHeld) {
+            lock.release()
+        }
     }
 
     private fun createNotification(isPlaying: Boolean): Notification {

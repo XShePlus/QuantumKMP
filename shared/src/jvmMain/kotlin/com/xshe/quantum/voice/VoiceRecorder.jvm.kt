@@ -12,7 +12,7 @@ class JvmVoiceRecorder : VoiceRecorder {
     private var fmt: AudioFormat? = null
     private var startMs = 0L
 
-    override fun startRecording() {
+    override suspend fun startRecording() {
         val format = AudioFormat(16000f, 16, 1, true, false)
         fmt = format
         val info = DataLine.Info(TargetDataLine::class.java, format)
@@ -65,3 +65,5 @@ class JvmVoiceRecorder : VoiceRecorder {
 }
 
 actual fun createVoiceRecorder(): VoiceRecorder = JvmVoiceRecorder()
+
+actual fun requestAudioPermission(onResult: (Boolean) -> Unit) = onResult(true)

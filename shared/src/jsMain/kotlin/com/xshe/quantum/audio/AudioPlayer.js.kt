@@ -20,13 +20,14 @@ class JsAudioPlayer : AudioPlayer {
      * 用一个时间窗口（约等于网络+解码缓冲）作为"应已就绪"的上界。
      */
     private var switchingDeadline: Double = 0.0
-    private val SWITCH_GUARD_MS = 8000.0
+    private val SWITCH_GUARD_MS = 4000.0
 
     /**
      * 上一次触发 'error' 事件的时间戳。5s 内不再重试同一 URL，
      * 对应原 Android [lastErrorTime] + [ERROR_BACKOFF] 防 -38 反馈循环。
      */
     private var lastErrorTime: Double = 0.0
+    private var lastErrorUrl: String? = null
     private val ERROR_BACKOFF_MS = 5000.0
 
     /**
@@ -95,13 +96,17 @@ class JsAudioPlayer : AudioPlayer {
      */
     override fun markUserGestureConsumed() {
         if (!playbackEnabled) return
+        // 用户明确要求播放时允许立即重试；错误退避只用于拦截 SSE 自动重试循环。
+        lastErrorTime = 0.0
+        lastErrorUrl = null
         if (userGestureConsumed) return
         userGestureConsumed = true
         val a = audio
         val url = pendingPlayUrl
         if (a != null && url != null) {
             shouldPlayWhenReady = true
-            a.play().catch { onError?.invoke("Audio play failed: ${it.asDynamic().message ?: "unknown"}") }
+            // playTrack/requestRemotePlayback 会在同一个用户事件中紧接着调用 play(url)。
+            // 此处直接 play 会在切换 URL 时被随后的 pause/load 中断并产生 AbortError。
         }
         // 消费完即清空——pendingPlayUrl 只用于延后首播,一旦解锁就该让路,
         // 否则后续 play() 切到新曲目时如果 SSE 推 "新曲目+暂停" 触发 player.pause()
@@ -115,6 +120,38 @@ class JsAudioPlayer : AudioPlayer {
         if (isSwitchingTrack && now < switchingDeadline) return true
         if (pendingSeekTargetMs >= 0 && now < pendingSeekDeadline) return true
         return false
+    }
+
+    override fun resumePlayback() {
+        if (!playbackEnabled) return
+        val a = audio ?: return
+        if (!userGestureConsumed) {
+            pendingPlayUrl = currentUrl
+            shouldPlayWhenReady = false
+            return
+        }
+        a.play().catch { onError?.invoke("resumePlayback failed: ${it.asDynamic().message ?: "unknown"}") }
+    }
+
+    override fun prefetch(url: String) {
+        if (!playbackEnabled) return
+        val now = js("Date.now()") as Double
+        if (lastErrorUrl == url && now - lastErrorTime < ERROR_BACKOFF_MS) return
+        val a = audio ?: run {
+            val newAudio = Audio(url)
+            val generation = ++audioGeneration
+            registerListeners(newAudio, url, generation)
+            audio = newAudio
+            currentUrl = url
+            return
+        }
+        if (currentUrl == url) return
+        a.pause()
+        currentUrl = url
+        pendingSeekTargetMs = -1
+        a.preload = "auto"
+        a.src = url
+        a.load()
     }
 
     override fun play(url: String) {
@@ -145,6 +182,11 @@ class JsAudioPlayer : AudioPlayer {
 
         // 同一 URL 重复 play()：先看是否在切歌守卫期内（同 URL 不会触发新加载，应 no-op）
         if (currentUrl == url) {
+            if (!userGestureConsumed) {
+                pendingPlayUrl = url
+                shouldPlayWhenReady = false
+                return
+            }
             shouldPlayWhenReady = true
             if (isSwitchingTrack) {
                 // 守卫期内同 URL：什么都不做，等 canplay 事件自然 start
@@ -156,7 +198,7 @@ class JsAudioPlayer : AudioPlayer {
 
         // 不同 URL：先做错误退避检查，避免 1s 轮询反馈循环反复 reset+play
         val now = js("Date.now()") as Double
-        if (now - lastErrorTime < ERROR_BACKOFF_MS) {
+        if (lastErrorUrl == url && now - lastErrorTime < ERROR_BACKOFF_MS) {
             return
         }
 
@@ -172,16 +214,19 @@ class JsAudioPlayer : AudioPlayer {
         // 误报"曲目结束"，产生双触发 playNext / progress sync 抖动。
         a.pause()
         a.src = url
-        // 后续切歌时,userGestureConsumed 应该已经是 true(用户已经进过房间/点过歌),
-        // canplay 监听器里的 a.play() 自然会成功。pendingPlayUrl 清掉避免
-        // markUserGestureConsumed 误把上一首/刚切的歌重新触发。
-        pendingPlayUrl = null
+        // 首次用户交互前也可能收到远端再次切歌。保留最新 URL，确保 UI 继续显示
+        // “点击开始播放”，而不是静默停在已预加载但未获 autoplay 授权的新曲目。
+        pendingPlayUrl = if (userGestureConsumed) null else url
         a.load()  // 显式 load() 触发新一轮缓冲；canplay 事件回调内再 play()
     }
 
     private fun registerListeners(a: Audio, url: String, generation: Int) {
         a.addEventListener("canplay", {
             if (generation != audioGeneration) return@addEventListener
+            if (lastErrorUrl == currentUrl) {
+                lastErrorTime = 0.0
+                lastErrorUrl = null
+            }
             // 同步 bug 修复：原版用 `if (currentUrl != url) return` 跳过早先的 canplay。
             // 实际行为:audio 元素**复用**(只在首次 play() 创建一次),切歌只是设 src + load()
             // + 触发新一轮缓冲;切到新曲后 canplay 触发的是**新 src** 的就绪事件,但 listener
@@ -225,6 +270,9 @@ class JsAudioPlayer : AudioPlayer {
             // 我们这里没有显式设 src=""，但 SSE 切歌时偶发流 404 / 网络中断会触发。
             // 关键：把 lastErrorTime 推后，5s 内不再 retry 同一 URL，防止 feedback loop。
             lastErrorTime = js("Date.now()") as Double
+            lastErrorUrl = currentUrl
+            // 保留 audio 元素但清除逻辑 URL；退避到期或用户主动重试后会重新设置 src/load。
+            currentUrl = null
             isSwitchingTrack = false
             shouldPlayWhenReady = false
             // 错误时清掉 pendingPlayUrl——该 URL 没法播,留着会让 markUserGestureConsumed
@@ -245,6 +293,7 @@ class JsAudioPlayer : AudioPlayer {
 
     override fun pause() {
         shouldPlayWhenReady = false
+        pendingPlayUrl = null
         audio?.pause()
     }
 
@@ -279,6 +328,10 @@ class JsAudioPlayer : AudioPlayer {
 
     override fun setPlaybackEnabled(enabled: Boolean) {
         playbackEnabled = enabled
+        if (enabled) {
+            lastErrorTime = 0.0
+            lastErrorUrl = null
+        }
         if (!enabled) {
             stopAndClear()
         }

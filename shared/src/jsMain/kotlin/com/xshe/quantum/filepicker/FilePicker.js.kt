@@ -1,7 +1,10 @@
+@file:OptIn(kotlin.js.ExperimentalWasmJsInterop::class)
+
 package com.xshe.quantum.filepicker
 
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 @JsFun("() => document.createElement('input')")
 private external fun createFileInput(): JsAny
@@ -47,6 +50,20 @@ actual fun createFilePicker(): FilePicker = JsFilePicker
 object JsFilePicker : FilePicker {
     override suspend fun pickFiles(): List<PickedFile> = suspendCancellableCoroutine { cont ->
         val input = createFileInput()
+        var completed = false
+
+        fun complete(files: List<PickedFile>) {
+            if (completed || !cont.isActive) return
+            completed = true
+            cont.resume(files)
+        }
+
+        fun fail(error: Throwable) {
+            if (completed || !cont.isActive) return
+            completed = true
+            cont.resumeWithException(error)
+        }
+
         setElementProperty(input, "type", "file")
         setElementProperty(input, "multiple", true)
         setElementProperty(input, "accept", ".mp3,.flac,.aac,.wav,audio/*")
@@ -55,13 +72,13 @@ object JsFilePicker : FilePicker {
             try {
                 val files = ev?.let { eventTargetFiles(it) }
                 if (files == null) {
-                    cont.resume(emptyList())
+                    complete(emptyList())
                     return@addElementListener
                 }
 
                 val length = fileListLength(files)
                 if (length == 0) {
-                    cont.resume(emptyList())
+                    complete(emptyList())
                     return@addElementListener
                 }
 
@@ -85,22 +102,28 @@ object JsFilePicker : FilePicker {
                             results[i] = name to bytes
                             remaining--
                             if (remaining == 0) {
-                                cont.resume(results.mapNotNull { it }.map { (n, b) -> PickedFile(n, b) })
+                                complete(results.mapNotNull { it }.map { (n, b) -> PickedFile(n, b) })
                             }
                         },
                         onReject = { _ ->
                             remaining--
                             if (remaining == 0) {
-                                cont.resume(results.mapNotNull { it }.map { (n, b) -> PickedFile(n, b) })
+                                complete(results.mapNotNull { it }.map { (n, b) -> PickedFile(n, b) })
                             }
                         }
                     )
                 }
-            } catch (_: Throwable) {
-                cont.resume(emptyList())
+            } catch (error: Throwable) {
+                fail(error)
             }
         }
 
-        clickElement(input)
+        addElementListener(input, "cancel") { complete(emptyList()) }
+
+        try {
+            clickElement(input)
+        } catch (error: Throwable) {
+            fail(error)
+        }
     }
 }

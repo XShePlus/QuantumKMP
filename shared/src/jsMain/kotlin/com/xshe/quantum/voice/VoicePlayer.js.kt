@@ -10,8 +10,10 @@ class JsVoicePlayer : VoicePlayer {
         stop()
         val a = Audio(url)
         audio = a
-        a.addEventListener("ended", { audio = null; onDone() })
-        a.play().catch { err -> audio = null; onError(err.asDynamic().message?.toString() ?: "error") }
+        // identity check：stop() 后 audio=null，旧 audio 的事件不会误触 onDone/onError
+        a.addEventListener("ended", { if (audio === a) { audio = null; onDone() } })
+        a.addEventListener("error", { if (audio === a) { audio = null; onError("playback error") } })
+        a.play().catch { err -> if (audio === a) { audio = null; onError(err.asDynamic().message?.toString() ?: "error") } }
     }
 
     override fun stop() {

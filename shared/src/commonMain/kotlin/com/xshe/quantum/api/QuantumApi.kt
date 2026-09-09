@@ -12,11 +12,12 @@ object QuantumApi {
 
     fun formatUrl(host: String): String {
         val trimmed = host.trim()
-        return if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-            trimmed
-        } else {
-            "https://$trimmed"
+        val normalized = when {
+            trimmed.startsWith("http://", ignoreCase = true) -> "http://${trimmed.substring(7)}"
+            trimmed.startsWith("https://", ignoreCase = true) -> "https://${trimmed.substring(8)}"
+            else -> "https://$trimmed"
         }
+        return normalized.trimEnd('/')
     }
 
     suspend fun verifyConnect(hostName: String): Result<ServerInfo> = runCatching {
@@ -117,6 +118,46 @@ object QuantumApi {
         if (!response.status.isSuccess()) throw Exception("Update status failed: ${response.status}")
     }
 
+    suspend fun updatePlaylist(
+        hostName: String,
+        roomName: String,
+        userName: String,
+        playlist: List<PlaylistEntry>,
+        playbackMode: PlaybackMode,
+        playNext: PlaylistEntry?
+    ): Result<PlaylistState> = runCatching {
+        val response = QuantumHttpClient.client.post("${formatUrl(hostName)}/api/update_playlist") {
+            contentType(ContentType.Application.Json)
+            setBody(UpdatePlaylistRequest(roomName, userName, playlist, playbackMode, playNext))
+        }
+        if (!response.status.isSuccess()) throw Exception("Update playlist failed: ${response.status}")
+        response.body<PlaylistState>()
+    }
+
+    suspend fun advancePlaylist(
+        hostName: String,
+        roomName: String,
+        userName: String,
+        action: String,
+        expectedMusic: String,
+        expectedIsExample: Boolean
+    ): Result<MusicStatus> = runCatching {
+        val response = QuantumHttpClient.client.post("${formatUrl(hostName)}/api/advance_playlist") {
+            contentType(ContentType.Application.Json)
+            setBody(
+                AdvancePlaylistRequest(
+                    roomName,
+                    userName,
+                    action,
+                    expectedMusic,
+                    expectedIsExample
+                )
+            )
+        }
+        if (!response.status.isSuccess()) throw Exception("Advance playlist failed: ${response.status}")
+        response.body<MusicStatus>()
+    }
+
     suspend fun getPAMNumber(hostName: String, roomName: String): Result<RoomNumbers> = runCatching {
         val url = formatUrl(hostName)
         val response = QuantumHttpClient.client.post("$url/api/get_numbers") {
@@ -187,6 +228,22 @@ object QuantumApi {
         return "$url/api/cover/$encodedRoom/$encodedFile"
     }
 
+    suspend fun getLyrics(
+        hostName: String,
+        roomName: String,
+        fileName: String,
+        isExample: Boolean
+    ): Result<LyricsResponse> = runCatching {
+        val url = formatUrl(hostName)
+        val encodedLibrary = (if (isExample) "example" else roomName).encodeUrlPathSegment()
+        val encodedFile = fileName.encodeUrlPathSegment()
+        val response = QuantumHttpClient.client.get("$url/api/lyrics/$encodedLibrary/$encodedFile")
+        if (!response.status.isSuccess()) {
+            throw Exception("Lyrics request failed: ${response.status}")
+        }
+        response.body<LyricsResponse>()
+    }
+
     suspend fun uploadVoice(
         url: String, roomName: String, audioBytes: ByteArray, fileName: String, durationMs: Int
     ): Result<UploadVoiceResponse> = runCatching {
@@ -198,9 +255,11 @@ object QuantumApi {
                 append("file", audioBytes, Headers.build {
                     append(HttpHeaders.ContentDisposition, "filename=\"$fileName\"")
                     append(HttpHeaders.ContentType, when {
-                        fileName.endsWith(".m4a") -> "audio/m4a"
-                        fileName.endsWith(".wav") -> "audio/wav"
-                        else -> "audio/webm"
+                        fileName.endsWith(".m4a")  -> "audio/mp4"
+                        fileName.endsWith(".aac")  -> "audio/aac"
+                        fileName.endsWith(".wav")  -> "audio/wav"
+                        fileName.endsWith(".ogg")  -> "audio/ogg"
+                        else                       -> "audio/webm"
                     })
                 })
             }))

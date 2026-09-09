@@ -13,14 +13,29 @@ class AndroidVoicePlayer : VoicePlayer {
         val mp = MediaPlayer()
         player = mp
         // identity check 防止 stop() 后释放的旧 player 回调污染新状态
-        mp.setOnCompletionListener { completed -> if (completed === mp) { _isPlaying = false; onDone() } }
+        mp.setOnCompletionListener { completed ->
+            if (completed === mp) {
+                _isPlaying = false
+                player = null
+                try { mp.release() } catch (_: Exception) {}
+                onDone()
+            }
+        }
         mp.setOnErrorListener { failed, what, extra ->
-            if (failed === mp) { _isPlaying = false; onError("error what=$what extra=$extra") }
+            if (failed === mp) {
+                _isPlaying = false
+                player = null
+                try { mp.release() } catch (_: Exception) {}
+                onError("error what=$what extra=$extra")
+            }
             true
         }
         try {
             mp.setDataSource(url)
-            mp.setOnPreparedListener { it.start(); _isPlaying = true }
+            // identity check：stop() 后 player=null，防止 prepareAsync 回调在已停止的 player 上置 _isPlaying=true
+            mp.setOnPreparedListener { prepared ->
+                if (player === mp) { prepared.start(); _isPlaying = true }
+            }
             mp.prepareAsync()
         } catch (e: Exception) {
             player = null

@@ -49,6 +49,7 @@ class KtorSseClient {
             while (!stopped && isActive) {
                 try {
                     connect(hostName, roomName, userName)
+                    if (!stopped) throw Exception("SSE stream ended")
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {

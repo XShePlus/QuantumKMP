@@ -53,6 +53,14 @@ class ServiceAudioPlayer internal constructor(
         service.pausePlayback()
     }
 
+    override fun setTemporarilyInterrupted(interrupted: Boolean) {
+        service.setPlaybackInterrupted(interrupted)
+    }
+
+    override fun resumePlayback() {
+        service.resumePlaybackAfterVoice()
+    }
+
     override fun stop() {
         service.stopMusic()
     }
@@ -75,5 +83,12 @@ class ServiceAudioPlayer internal constructor(
         val isJoin = host.isNotBlank() && room.isNotBlank() && room != "null"
         service.setRoomInfo(host, room, user)
         service.setHasJoinedRoom(isJoin)
+    }
+
+    override fun syncPlaylist(
+        playlist: List<com.xshe.quantum.model.PlaylistEntry>,
+        playbackMode: com.xshe.quantum.model.PlaybackMode
+    ) {
+        service.setPlaylistState(playlist, playbackMode)
     }
 }

@@ -2,6 +2,7 @@ package com.xshe.quantum.audio
 
 import android.util.Log
 import com.xshe.quantum.ApplicationContextHolder
+import com.xshe.quantum.service.MusicService
 
 /**
  * AudioPlayer Android actual 实现。
@@ -21,17 +22,22 @@ actual fun createAudioPlayer(): AudioPlayer = BridgeAudioPlayer()
  * 切换回 ServiceAudioPlayer 时自动释放降级播放器，避免双音频叠加。
  */
 internal class BridgeAudioPlayer : AudioPlayer {
-    private val fallback by lazy { AndroidAudioPlayer() }
-
-    private val delegate: AudioPlayer
-        get() = ApplicationContextHolder.musicService?.servicePlayer ?: fallback
+    private var fallbackPlayer: AndroidAudioPlayer? = null
+    private var lastSyncedService: MusicService? = null
+    private var cachedHost: String = ""
+    private var cachedRoom: String = ""
+    private var cachedUser: String = ""
+    private var hasCachedRoomState: Boolean = false
+    private var cachedPlaylist: List<com.xshe.quantum.model.PlaylistEntry> = emptyList()
+    private var cachedPlaybackMode = com.xshe.quantum.model.PlaybackMode.SEQUENTIAL
+    private var hasCachedPlaylistState: Boolean = false
 
     /**
      * 缓存的 ViewModel 回调。setter 可能在 MusicService.onCreate 之前调用，
      * 此时 servicePlayer 不存在，回调只写到 fallback。MusicService.onCreate
      * 完成后 servicePlayer 的 onCompletion/onError 等仍为 null，导致 ExoPlayer
      * 完成或出错时回调不触发。这里缓存所有 setter 值，每次 delegate 实际使用时
-     * 通过 [syncCallbacksToDelegate] 把缓存刷到 servicePlayer 上。
+     * 通过 [syncCallbacksTo] 把缓存刷到 servicePlayer 上。
      */
     private var cachedOnRemoteMusicStatus: ((com.xshe.quantum.model.MusicStatus) -> Unit)? = null
     private var cachedOnPrepared: (() -> Unit)? = null
@@ -42,69 +48,127 @@ internal class BridgeAudioPlayer : AudioPlayer {
      * 把缓存的回调刷到当前 delegate（servicePlayer 若可用），处理 setter 调用早于
      * MusicService.onCreate 的竞态。
      */
-    private fun syncCallbacksToDelegate() {
-        val target = ApplicationContextHolder.musicService?.servicePlayer ?: return
-        if (target.onRemoteMusicStatus == null) target.onRemoteMusicStatus = cachedOnRemoteMusicStatus
-        if (target.onPrepared == null) target.onPrepared = cachedOnPrepared
-        if (target.onCompletion == null) target.onCompletion = cachedOnCompletion
-        if (target.onError == null) target.onError = cachedOnError
+    private fun syncCallbacksTo(target: AudioPlayer) {
+        target.onRemoteMusicStatus = cachedOnRemoteMusicStatus
+        target.onPrepared = cachedOnPrepared
+        target.onCompletion = cachedOnCompletion
+        target.onError = cachedOnError
     }
 
-    override val handlesMusicSyncNatively: Boolean get() = delegate.handlesMusicSyncNatively
-    override val isPlaying: Boolean get() = delegate.isPlaying
-    override val duration: Int get() = delegate.duration
-    override val currentPosition: Int get() = delegate.currentPosition
+    private fun fallback(): AndroidAudioPlayer {
+        return fallbackPlayer ?: AndroidAudioPlayer().also {
+            syncCallbacksTo(it)
+            fallbackPlayer = it
+        }
+    }
+
+    /**
+     * Service 可能晚于 ViewModel 创建。首次发现新 Service 时补发已经缓存的房间信息，
+     * 再释放冷启动播放器，后续所有控制命令都落到同一个 Service 播放器上。
+     */
+    private fun serviceDelegate(): AudioPlayer? {
+        val service = ApplicationContextHolder.musicService ?: return null
+        val target = service.servicePlayer
+        syncCallbacksTo(target)
+        if (lastSyncedService !== service) {
+            if (hasCachedRoomState) {
+                target.syncRoom(cachedHost, cachedRoom, cachedUser)
+            }
+            if (hasCachedPlaylistState) {
+                target.syncPlaylist(cachedPlaylist, cachedPlaybackMode)
+            }
+            lastSyncedService = service
+        }
+        fallbackPlayer?.release()
+        fallbackPlayer = null
+        return target
+    }
+
+    private fun delegate(): AudioPlayer = serviceDelegate() ?: fallback()
+
+    override val handlesMusicSyncNatively: Boolean get() = delegate().handlesMusicSyncNatively
+    override val isPlaying: Boolean get() = delegate().isPlaying
+    override val duration: Int get() = delegate().duration
+    override val currentPosition: Int get() = delegate().currentPosition
 
     override fun play(url: String) {
-        val d = delegate
-        if (d !== fallback) {
-            syncCallbacksToDelegate()
-            fallback.release()  // 切回 Service 时释放降级播放器
-        }
-        d.play(url)
+        delegate().play(url)
     }
 
-    override fun pause() = delegate.pause()
-    override fun stop() = delegate.stop()
-    override fun seekTo(positionMs: Int) = delegate.seekTo(positionMs)
-    override fun release() { delegate.release(); fallback.release() }
+    override fun pause() = delegate().pause()
+    override fun setTemporarilyInterrupted(interrupted: Boolean) =
+        delegate().setTemporarilyInterrupted(interrupted)
+    override fun resumePlayback() = delegate().resumePlayback()
+    override fun stop() = delegate().stop()
+    override fun seekTo(positionMs: Int) = delegate().seekTo(positionMs)
+    override fun release() {
+        serviceDelegate()?.release()
+        fallbackPlayer?.release()
+        fallbackPlayer = null
+    }
+
     override fun syncRoom(host: String, room: String, user: String) {
-        // 优先同步到 MusicService（即使冷启动时 delegate 还不是它）
+        cachedHost = host
+        cachedRoom = room
+        cachedUser = user
+        hasCachedRoomState = true
         val service = ApplicationContextHolder.musicService
         if (service != null) {
-            syncCallbacksToDelegate()
-            service.servicePlayer.syncRoom(host, room, user)
+            val target = service.servicePlayer
+            syncCallbacksTo(target)
+            target.syncRoom(host, room, user)
+            lastSyncedService = service
+            fallbackPlayer?.release()
+            fallbackPlayer = null
         } else {
-            fallback.syncRoom(host, room, user)
+            fallback().syncRoom(host, room, user)
         }
+    }
+
+    override fun syncPlaylist(
+        playlist: List<com.xshe.quantum.model.PlaylistEntry>,
+        playbackMode: com.xshe.quantum.model.PlaybackMode
+    ) {
+        cachedPlaylist = playlist
+        cachedPlaybackMode = playbackMode
+        hasCachedPlaylistState = true
+        delegate().syncPlaylist(playlist, playbackMode)
     }
 
     override var onRemoteMusicStatus: ((com.xshe.quantum.model.MusicStatus) -> Unit)?
-        get() = delegate.onRemoteMusicStatus ?: fallback.onRemoteMusicStatus
+        get() = ApplicationContextHolder.musicService?.servicePlayer?.onRemoteMusicStatus
+            ?: fallbackPlayer?.onRemoteMusicStatus
+            ?: cachedOnRemoteMusicStatus
         set(value) {
             cachedOnRemoteMusicStatus = value
-            fallback.onRemoteMusicStatus = value
+            fallbackPlayer?.onRemoteMusicStatus = value
             ApplicationContextHolder.musicService?.servicePlayer?.onRemoteMusicStatus = value
         }
     override var onPrepared: (() -> Unit)?
-        get() = delegate.onPrepared ?: fallback.onPrepared
+        get() = ApplicationContextHolder.musicService?.servicePlayer?.onPrepared
+            ?: fallbackPlayer?.onPrepared
+            ?: cachedOnPrepared
         set(value) {
             cachedOnPrepared = value
-            fallback.onPrepared = value
+            fallbackPlayer?.onPrepared = value
             ApplicationContextHolder.musicService?.servicePlayer?.onPrepared = value
         }
     override var onCompletion: (() -> Unit)?
-        get() = delegate.onCompletion ?: fallback.onCompletion
+        get() = ApplicationContextHolder.musicService?.servicePlayer?.onCompletion
+            ?: fallbackPlayer?.onCompletion
+            ?: cachedOnCompletion
         set(value) {
             cachedOnCompletion = value
-            fallback.onCompletion = value
+            fallbackPlayer?.onCompletion = value
             ApplicationContextHolder.musicService?.servicePlayer?.onCompletion = value
         }
     override var onError: ((String) -> Unit)?
-        get() = delegate.onError ?: fallback.onError
+        get() = ApplicationContextHolder.musicService?.servicePlayer?.onError
+            ?: fallbackPlayer?.onError
+            ?: cachedOnError
         set(value) {
             cachedOnError = value
-            fallback.onError = value
+            fallbackPlayer?.onError = value
             ApplicationContextHolder.musicService?.servicePlayer?.onError = value
         }
 }
@@ -159,6 +223,10 @@ internal class AndroidAudioPlayer : AudioPlayer {
 
     override fun pause() {
         try { exoPlayer?.pause() } catch (e: Exception) { Log.e("AudioPlayer", "pause error", e) }
+    }
+
+    override fun resumePlayback() {
+        try { exoPlayer?.start() } catch (e: Exception) { Log.e("AudioPlayer", "resume error", e) }
     }
 
     override fun stop() {

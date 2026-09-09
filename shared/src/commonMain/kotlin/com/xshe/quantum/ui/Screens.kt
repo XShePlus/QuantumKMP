@@ -6,6 +6,7 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -21,26 +22,42 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.Dp
+import com.xshe.quantum.getPlatform
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.xshe.quantum.api.SseConnectionState
 import com.xshe.quantum.api.currentTimeMillis
+import com.xshe.quantum.model.activeLyricIndex
 import com.xshe.quantum.model.formatTime
 import com.xshe.quantum.model.parseVoiceMessage
+import com.xshe.quantum.model.PlaybackMode
+import com.xshe.quantum.model.PlaylistEntry
 import com.xshe.quantum.viewmodel.QuantumViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.*
 import top.yukonga.miuix.kmp.icon.MiuixIcons
@@ -52,6 +69,67 @@ import androidx.compose.material3.LinearProgressIndicator
 // Breakpoint for adaptive layout
 // ─────────────────────────────────────────────
 private val DESKTOP_BREAKPOINT = 840.dp
+
+/** 当前主题是否为暗色（按 background 亮度判定，与具体 dark 判定来源解耦）。 */
+private val isDarkColors: Boolean
+    @Composable get() = MiuixTheme.colorScheme.background.luminance() < 0.5f
+
+/**
+ * 顶栏 / 播放条等「贯穿整屏的 bar」应使用的背景色。
+ *
+ * Miuix 暗色主题里 `surface` 是纯黑 (#000000)，而内容区背景是 `#242424`。
+ * 直接用 surface 会让顶栏和底部播放条变成两条刺眼的纯黑带，在大屏横屏下尤其像
+ * 丑陋的黑边框。改为在暗色下用「背景色 + 少量白」抬升出一个比内容区略亮的表面
+ * （类 Material 3 elevation tint），既有层次又不割裂。亮色下 surface(#F7F7F7)
+ * 本就比白背景略深、观感良好，保持原样。
+ */
+private val barSurfaceColor: Color
+    @Composable get() = if (isDarkColors) {
+        Color.White.copy(alpha = 0.06f).compositeOver(MiuixTheme.colorScheme.background)
+    } else {
+        MiuixTheme.colorScheme.surface
+    }
+
+/** 在组件底部画一条 1px 分隔线（替代重色块 / 阴影，用于暗色下的 bar 边界）。 */
+private fun Modifier.drawBottomHairline(): Modifier = composed {
+    val lineColor = MiuixTheme.colorScheme.outline.copy(alpha = 0.4f)
+    drawBehind {
+        val h = 1.dp.toPx()
+        drawRect(
+            color = lineColor,
+            topLeft = androidx.compose.ui.geometry.Offset(0f, size.height - h),
+            size = androidx.compose.ui.geometry.Size(size.width, h)
+        )
+    }
+}
+
+/** Web/Desktop 平台（非 Android）才需要拦截 Enter 发送消息。*/
+private val isWebOrDesktop: Boolean get() = !getPlatform().name.startsWith("Android")
+
+/**
+ * 为聊天输入框添加键盘快捷键：
+ *  - Enter（无修饰键）→ 触发 onSend
+ *  - Ctrl+Enter 或 Ctrl+N → 插入换行
+ * 仅在 Web / Desktop 生效；Android 物理键盘 Enter 行为不变。
+ */
+private fun Modifier.chatKeyEvents(
+    inputMessage: () -> String,
+    onInputChange: (String) -> Unit,
+    onSend: () -> Unit
+): Modifier = if (!isWebOrDesktop) this else this.onPreviewKeyEvent { event ->
+    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+    when {
+        event.key == Key.Enter && !event.isCtrlPressed -> {
+            if (inputMessage().isNotBlank()) onSend()
+            true
+        }
+        (event.key == Key.Enter || event.key == Key.N) && event.isCtrlPressed -> {
+            onInputChange(inputMessage() + "\n")
+            true
+        }
+        else -> false
+    }
+}
 
 // ─────────────────────────────────────────────
 // ChatMessageBubble (common)
@@ -330,7 +408,7 @@ private fun DesktopLayout(viewModel: QuantumViewModel) {
                     )
 
                     // Music panel
-                    DesktopMusicPanel(
+                    DesktopMusicAndLyricsPanel(
                         viewModel = viewModel,
                         modifier = Modifier.weight(1f).fillMaxHeight()
                     )
@@ -622,7 +700,8 @@ private fun DesktopTopBar(viewModel: QuantumViewModel) {
         modifier = Modifier
             .fillMaxWidth()
             .height(48.dp)
-            .background(MiuixTheme.colorScheme.surface)
+            .background(barSurfaceColor)
+            .drawBottomHairline()
             .padding(horizontal = 16.dp)
     ) {
         Row(
@@ -729,7 +808,15 @@ private fun DesktopChatPanel(
                 onValueChange = { inputMessage = it },
                 label = "说点什么...",
                 useLabelAsPlaceholder = true,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f).chatKeyEvents(
+                    inputMessage = { inputMessage },
+                    onInputChange = { inputMessage = it },
+                    onSend = {
+                        if (inputMessage.isNotBlank()) {
+                            viewModel.sendMessage(inputMessage); inputMessage = ""
+                        }
+                    }
+                )
             )
             Spacer(Modifier.width(8.dp))
             // 麦克风按钮
@@ -753,6 +840,55 @@ private fun DesktopChatPanel(
 // ─────────────────────────────────────────────
 // Desktop Music Panel
 // ─────────────────────────────────────────────
+
+@Composable
+private fun DesktopMusicAndLyricsPanel(
+    viewModel: QuantumViewModel,
+    modifier: Modifier
+) {
+    var selectedSection by remember { mutableIntStateOf(0) }
+    Column(modifier) {
+        Row(
+            modifier = Modifier.fillMaxWidth().height(44.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            listOf("音乐", "歌词").forEachIndexed { index, label ->
+                val selected = selectedSection == index
+                val indicatorColor = MiuixTheme.colorScheme.primary
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clickable { selectedSection = index }
+                        .drawBehind {
+                            if (selected) {
+                                drawRect(
+                                    color = indicatorColor,
+                                    topLeft = androidx.compose.ui.geometry.Offset(0f, size.height - 2.dp.toPx()),
+                                    size = androidx.compose.ui.geometry.Size(size.width, 2.dp.toPx())
+                                )
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        style = MiuixTheme.textStyles.body2,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                        color = if (selected) MiuixTheme.colorScheme.primary
+                        else MiuixTheme.colorScheme.onSurface.copy(alpha = 0.65f)
+                    )
+                }
+            }
+        }
+        HorizontalDivider(color = MiuixTheme.colorScheme.outline.copy(alpha = 0.2f))
+        if (selectedSection == 0) {
+            DesktopMusicPanel(viewModel, Modifier.weight(1f).fillMaxWidth())
+        } else {
+            LyricsPanel(viewModel, Modifier.weight(1f).fillMaxWidth())
+        }
+    }
+}
 
 @Composable
 private fun DesktopMusicPanel(
@@ -805,10 +941,19 @@ private fun DesktopMusicPanel(
                     IconButton(
                         onClick = {
                             isPicking = true
-                            scope.launch {
-                                val files = viewModel.filePicker.pickFiles()
-                                if (files.isNotEmpty()) viewModel.uploadFiles(files)
-                                isPicking = false
+                            // Web 要求 input.click() 仍在用户点击的同步调用栈中执行，
+                            // UNDISPATCHED 保证协程立即进入 pickFiles() 直到它挂起。
+                            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                try {
+                                    val files = viewModel.filePicker.pickFiles()
+                                    if (files.isNotEmpty()) viewModel.uploadFiles(files)
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (error: Throwable) {
+                                    viewModel.toast("无法打开文件选择器: ${error.message ?: "未知错误"}")
+                                } finally {
+                                    isPicking = false
+                                }
                             }
                         },
                         enabled = !isPicking && !viewModel.isUploading,
@@ -889,7 +1034,13 @@ private fun DesktopMusicPanel(
                     coverUrl = viewModel.getCoverUrl(fileName),
                     isThisTrack = viewModel.currentPlayingTrack == fileName,
                     isPlaying = viewModel.isPlaying,
-                    onPlayClick = { viewModel.playTrack(fileName, viewModel.isExampleMode) }
+                    isInPlaylist = viewModel.isInPlaylist(fileName, viewModel.isExampleMode),
+                    onPlayClick = { viewModel.playTrack(fileName, viewModel.isExampleMode) },
+                    onPlayNext = { viewModel.playNextLater(fileName, viewModel.isExampleMode) },
+                    onAddToPlaylist = { viewModel.addToPlaylist(fileName, viewModel.isExampleMode) },
+                    onRemoveFromPlaylist = {
+                        viewModel.removeFromPlaylist(PlaylistEntry(fileName, viewModel.isExampleMode))
+                    }
                 )
             }
 
@@ -954,6 +1105,13 @@ private fun MobileLayout(viewModel: QuantumViewModel) {
                         label = "音乐",
                         enabled = !isCanSelected
                     )
+                    NavigationBarItem(
+                        selected = viewModel.selectedTab == 3,
+                        onClick = { viewModel.selectTab(3) },
+                        icon = MiuixIcons.Notes,
+                        label = "歌词",
+                        enabled = !isCanSelected
+                    )
                 }
             }
         }
@@ -965,7 +1123,7 @@ private fun MobileLayout(viewModel: QuantumViewModel) {
         ) {
             // Top bar
             Box(
-                modifier = Modifier.fillMaxWidth().background(MiuixTheme.colorScheme.surface)
+                modifier = Modifier.fillMaxWidth().background(barSurfaceColor)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
@@ -1045,7 +1203,230 @@ private fun MobileLayout(viewModel: QuantumViewModel) {
                         0 -> HostList(viewModel)
                         1 -> ChatView(viewModel)
                         2 -> MusicView(viewModel)
+                        3 -> LyricsView(viewModel)
                     }
+                }
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// Lyrics - synced scrolling view
+// ─────────────────────────────────────────────
+
+@Composable
+private fun LyricsView(viewModel: QuantumViewModel) {
+    Column(Modifier.fillMaxSize()) {
+        LyricsPanel(viewModel, Modifier.weight(1f).fillMaxWidth())
+        PlayerControlBar(viewModel)
+    }
+}
+
+@Composable
+private fun LyricsPanel(
+    viewModel: QuantumViewModel,
+    modifier: Modifier = Modifier
+) {
+    val player = viewModel.audioPlayer
+    val lines = viewModel.lyricLines
+    val track = viewModel.currentPlayingTrack
+    val listState = rememberLazyListState()
+    var positionMs by remember(track, player) {
+        mutableIntStateOf(player?.currentPosition ?: 0)
+    }
+
+    LaunchedEffect(track, player) {
+        while (isActive) {
+            positionMs = player?.currentPosition ?: 0
+            delay(if (viewModel.isPlaying) 120 else 400)
+        }
+    }
+
+    val activeIndex = remember(lines, positionMs) {
+        activeLyricIndex(lines, positionMs)
+    }
+    LaunchedEffect(activeIndex, lines) {
+        if (activeIndex >= 0 && activeIndex < lines.size) {
+            // Keep two preceding lyric rows visible so the active row stays at the third row.
+            listState.animateScrollToItem((activeIndex - 2).coerceAtLeast(0))
+        }
+    }
+
+    Column(modifier = modifier.padding(horizontal = 20.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PlayerArtwork(
+                coverUrl = viewModel.getCurrentCoverUrl(),
+                isPlaying = viewModel.isPlaying,
+                modifier = Modifier.size(72.dp)
+            )
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = if (track.isBlank()) "未选择曲目" else track,
+                    style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.ExtraBold),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (viewModel.lyricsSource.isNotBlank()) {
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = viewModel.lyricsSource,
+                        style = MiuixTheme.textStyles.body2.copy(fontSize = 11.sp),
+                        color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.5f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        when {
+            viewModel.isLyricsLoading -> Box(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(28.dp))
+            }
+
+            lines.isEmpty() -> Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .clickable(enabled = track.isNotBlank()) { viewModel.retryLyrics() },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = viewModel.lyricsMessage,
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.55f)
+                )
+            }
+
+            else -> LazyColumn(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                state = listState,
+                // The scroll target already keeps two preceding rows visible. Extra top
+                // padding would push the active lyric below its intended third-row slot.
+                contentPadding = PaddingValues(bottom = 72.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                itemsIndexed(
+                    items = lines,
+                    key = { index, line -> "${line.timeMs ?: -1}-$index" }
+                ) { index, line ->
+                    val isActive = index == activeIndex
+                    val focusProgress by animateFloatAsState(
+                        targetValue = if (isActive) 1f else 0f,
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMediumLow
+                        ),
+                        label = "lyricFocus"
+                    )
+                    val rowColor by animateColorAsState(
+                        targetValue = if (isActive) {
+                            MiuixTheme.colorScheme.primary.copy(alpha = 0.09f)
+                        } else {
+                            Color.Transparent
+                        },
+                        animationSpec = tween(220),
+                        label = "lyricBackground"
+                    )
+                    val primaryColor by animateColorAsState(
+                        targetValue = if (isActive) MiuixTheme.colorScheme.primary
+                        else MiuixTheme.colorScheme.onSurface.copy(alpha = 0.68f),
+                        animationSpec = tween(220),
+                        label = "lyricPrimaryColor"
+                    )
+                    val secondaryColor by animateColorAsState(
+                        targetValue = if (isActive) {
+                            MiuixTheme.colorScheme.onSurface.copy(alpha = 0.82f)
+                        } else {
+                            MiuixTheme.colorScheme.onSurface.copy(alpha = 0.48f)
+                        },
+                        animationSpec = tween(220),
+                        label = "lyricTranslationColor"
+                    )
+                    val timeColor by animateColorAsState(
+                        targetValue = if (isActive) MiuixTheme.colorScheme.primary.copy(alpha = 0.9f)
+                        else MiuixTheme.colorScheme.onSurface.copy(alpha = 0.38f),
+                        animationSpec = tween(220),
+                        label = "lyricTimeColor"
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(rowColor)
+                            .clickable(enabled = line.timeMs != null) {
+                                line.timeMs?.let(viewModel::seekTo)
+                            }
+                            .animateContentSize(
+                                animationSpec = spring(
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                    stiffness = Spring.StiffnessMediumLow
+                                )
+                            )
+                            .padding(horizontal = 8.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .graphicsLayer {
+                                    alpha = 0.78f + focusProgress * 0.22f
+                                    translationX = focusProgress * 4.dp.toPx()
+                                    scaleX = 0.985f + focusProgress * 0.015f
+                                    scaleY = 0.985f + focusProgress * 0.015f
+                                    transformOrigin = TransformOrigin(0f, 0.5f)
+                                }
+                        ) {
+                            Text(
+                                text = line.text,
+                                style = MiuixTheme.textStyles.body1.copy(
+                                    fontSize = (16f + focusProgress * 2f).sp,
+                                    fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Medium,
+                                    lineHeight = (23f + focusProgress).sp
+                                ),
+                                color = primaryColor
+                            )
+                            line.translation?.takeIf(String::isNotBlank)?.let { translation ->
+                                Spacer(Modifier.height(3.dp))
+                                Text(
+                                    text = translation,
+                                    style = MiuixTheme.textStyles.body2.copy(
+                                        fontSize = (13f + focusProgress).sp,
+                                        lineHeight = (19f + focusProgress).sp
+                                    ),
+                                    color = secondaryColor
+                                )
+                            }
+                        }
+
+                        line.timeMs?.let { timeMs ->
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                text = formatTime(timeMs),
+                                modifier = Modifier.width(44.dp),
+                                style = MiuixTheme.textStyles.body2.copy(
+                                    fontSize = 11.sp,
+                                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal
+                                ),
+                                color = timeColor,
+                                textAlign = TextAlign.End,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+                item(key = "lyrics-bottom-scroll-space") {
+                    // Let the final lyric rows reach the same third-row anchor position.
+                    Spacer(Modifier.fillParentMaxHeight(0.72f))
                 }
             }
         }
@@ -1643,7 +2024,15 @@ fun ChatView(viewModel: QuantumViewModel) {
                 onValueChange = { inputMessage = it },
                 label = "说点什么...",
                 useLabelAsPlaceholder = true,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f).chatKeyEvents(
+                    inputMessage = { inputMessage },
+                    onInputChange = { inputMessage = it },
+                    onSend = {
+                        if (inputMessage.isNotBlank()) {
+                            viewModel.sendMessage(inputMessage); inputMessage = ""
+                        }
+                    }
+                )
             )
             Spacer(Modifier.width(8.dp))
             VoiceRecordButton(viewModel)
@@ -1694,6 +2083,20 @@ fun MusicView(viewModel: QuantumViewModel) {
     val scope = rememberCoroutineScope()
     val currentDisplayList = viewModel.currentDisplayList()
 
+    // 竖屏「诡异空白」修复：LazyColumn 的 listState 在 房间列表 / 模板库 / 搜索结果 三种列表
+    // 之间共享。从滚动到中部的房间列表翻开模板库开关时，listState 保留的
+    // firstVisibleItemIndex 会被套用到新列表上——模板库因此从中部开始显示，顶部一片空白
+    // （新列表更短时甚至整屏空白）。列表「身份」切换时把滚动复位到顶部即可。
+    // activeListId 的分支必须与 currentDisplayList() 完全对应。
+    val activeListId = when {
+        viewModel.isExampleMode && viewModel.searchQuery.isNotBlank() -> 2
+        viewModel.isExampleMode -> 1
+        else -> 0
+    }
+    LaunchedEffect(activeListId) {
+        listState.scrollToItem(0)
+    }
+
     LaunchedEffect(viewModel.isExampleMode, viewModel.roomName, viewModel.savedHost) {
         if (viewModel.isExampleMode) {
             if (viewModel.exampleMusicList.isEmpty()) {
@@ -1725,32 +2128,45 @@ fun MusicView(viewModel: QuantumViewModel) {
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        // 竖屏「诡异空白」修复：原布局是 [上传按钮48dp][weight弹簧][模板开关]，
+        // 一进模板库上传按钮被隐藏 → 左侧留一个空盒子 + 一大段弹簧空白，开关孤零零飘在右上角。
+        // 改成与 DesktopMusicPanel 一致的「左标题 + 右控件」结构，标题填补左侧空白。
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(top = 16.dp, start = 16.dp, end = 16.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Box(
-                modifier = Modifier.size(48.dp),
-                contentAlignment = Alignment.Center
-            ) {
+            Text(
+                text = if (viewModel.isExampleMode) "模板音乐库" else "房间音乐",
+                style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.Bold)
+            )
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 if (!viewModel.isExampleMode) {
                     var isPicking by remember { mutableStateOf(false) }
 
                     IconButton(
                         onClick = {
                             isPicking = true
-                            scope.launch {
-                                val files = viewModel.filePicker.pickFiles()
-                                if (files.isNotEmpty()) {
-                                    viewModel.uploadFiles(files)
+                            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                try {
+                                    val files = viewModel.filePicker.pickFiles()
+                                    if (files.isNotEmpty()) {
+                                        viewModel.uploadFiles(files)
+                                    }
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (error: Throwable) {
+                                    viewModel.toast("无法打开文件选择器: ${error.message ?: "未知错误"}")
+                                } finally {
+                                    isPicking = false
                                 }
-                                isPicking = false
                             }
                         },
                         enabled = !isPicking && !viewModel.isUploading,
-                        modifier = Modifier.fillMaxSize()
+                        modifier = Modifier.size(40.dp)
                     ) {
                         Icon(
                             imageVector = MiuixIcons.Add,
@@ -1758,25 +2174,23 @@ fun MusicView(viewModel: QuantumViewModel) {
                             tint = MiuixTheme.colorScheme.primary
                         )
                     }
+                    Spacer(modifier = Modifier.width(8.dp))
                 }
-            }
 
-            Spacer(modifier = Modifier.weight(1f))
-
-            Row(
-                modifier = Modifier.combinedClickable(
-                    onClick = { viewModel.toggleExampleMode(!viewModel.isExampleMode) },
-                    indication = LocalIndication.current,
-                    interactionSource = remember { MutableInteractionSource() }
-                ),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("模板音乐库", modifier = Modifier.padding(end = 16.dp))
-                Switch(
-                    checked = viewModel.isExampleMode,
-                    onCheckedChange = { viewModel.toggleExampleMode(it) },
-                    modifier = Modifier.scale(1.1f),
-                )
+                Row(
+                    modifier = Modifier.combinedClickable(
+                        onClick = { viewModel.toggleExampleMode(!viewModel.isExampleMode) },
+                        indication = LocalIndication.current,
+                        interactionSource = remember { MutableInteractionSource() }
+                    ),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("模板", modifier = Modifier.padding(end = 8.dp))
+                    Switch(
+                        checked = viewModel.isExampleMode,
+                        onCheckedChange = { viewModel.toggleExampleMode(it) },
+                    )
+                }
             }
         }
 
@@ -1861,7 +2275,13 @@ fun MusicView(viewModel: QuantumViewModel) {
                     coverUrl = viewModel.getCoverUrl(fileName),
                     isThisTrack = viewModel.currentPlayingTrack == fileName,
                     isPlaying = viewModel.isPlaying,
-                    onPlayClick = { viewModel.playTrack(fileName, viewModel.isExampleMode) }
+                    isInPlaylist = viewModel.isInPlaylist(fileName, viewModel.isExampleMode),
+                    onPlayClick = { viewModel.playTrack(fileName, viewModel.isExampleMode) },
+                    onPlayNext = { viewModel.playNextLater(fileName, viewModel.isExampleMode) },
+                    onAddToPlaylist = { viewModel.addToPlaylist(fileName, viewModel.isExampleMode) },
+                    onRemoveFromPlaylist = {
+                        viewModel.removeFromPlaylist(PlaylistEntry(fileName, viewModel.isExampleMode))
+                    }
                 )
             }
 
@@ -1910,8 +2330,13 @@ fun MusicItem(
     coverUrl: String?,
     isThisTrack: Boolean,
     isPlaying: Boolean,
-    onPlayClick: () -> Unit
+    isInPlaylist: Boolean,
+    onPlayClick: () -> Unit,
+    onPlayNext: () -> Unit,
+    onAddToPlaylist: () -> Unit,
+    onRemoveFromPlaylist: () -> Unit
 ) {
+    var showMenu by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1964,13 +2389,96 @@ fun MusicItem(
             fontWeight = if (isThisTrack) FontWeight.Bold else FontWeight.Normal
         )
 
-        IconButton(onClick = onPlayClick) {
-            Icon(
-                imageVector = if (isThisTrack && isPlaying)
-                    MiuixIcons.Pause
-                else
-                    MiuixIcons.Play,
-                contentDescription = null
+        if (isThisTrack && isPlaying) {
+            // 正在播放当前曲目：显示动态均衡器条，代替原先会误导的"暂停"图标
+            // （点击列表项实际是重新播放，不是暂停）。
+            EqualizerBars(
+                color = MiuixTheme.colorScheme.primary,
+                modifier = Modifier.padding(horizontal = 12.dp)
+            )
+        } else {
+            IconButton(onClick = onPlayClick) {
+                Icon(
+                    imageVector = MiuixIcons.Play,
+                    contentDescription = "播放",
+                    tint = if (isThisTrack) MiuixTheme.colorScheme.primary
+                    else MiuixTheme.colorScheme.onSurface
+                )
+            }
+        }
+
+        Box {
+            IconButton(onClick = { showMenu = true }) {
+                Icon(MiuixIcons.More, contentDescription = "歌曲操作")
+            }
+            DropdownMenu(
+                expanded = showMenu,
+                onDismissRequest = { showMenu = false },
+                containerColor = MiuixTheme.colorScheme.surface
+            ) {
+                DropdownMenuItem(
+                    text = { Text("下一首播放") },
+                    leadingIcon = { Icon(MiuixIcons.ChevronForward, null) },
+                    onClick = { showMenu = false; onPlayNext() }
+                )
+                DropdownMenuItem(
+                    text = { Text(if (isInPlaylist) "从歌单移除" else "加入歌单") },
+                    leadingIcon = {
+                        Icon(if (isInPlaylist) MiuixIcons.Delete else MiuixIcons.Playlist, null)
+                    },
+                    enabled = !isThisTrack || !isInPlaylist,
+                    onClick = {
+                        showMenu = false
+                        if (isInPlaylist) onRemoveFromPlaylist() else onAddToPlaylist()
+                    }
+                )
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// EqualizerBars — 播放中动态均衡器指示条
+//  - 3~4 条竖线以不同相位循环起伏，是现代音乐 App 通用的"正在播放"视觉语言
+//  - 纯指示用途，不接收点击
+// ─────────────────────────────────────────────
+
+@Composable
+fun EqualizerBars(
+    color: Color,
+    modifier: Modifier = Modifier,
+    barCount: Int = 4,
+    maxHeight: Dp = 18.dp,
+) {
+    val transition = rememberInfiniteTransition(label = "equalizer")
+    // 每条竖线用不同的动画时长和相位，形成错落起伏
+    val durations = remember(barCount) { listOf(520, 700, 610, 780) }
+    val minFraction = 0.28f
+
+    Row(
+        modifier = modifier.height(maxHeight),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        repeat(barCount) { index ->
+            val fraction by transition.animateFloat(
+                initialValue = minFraction,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(
+                        durationMillis = durations[index % durations.size],
+                        easing = FastOutSlowInEasing
+                    ),
+                    repeatMode = RepeatMode.Reverse,
+                    initialStartOffset = StartOffset(index * 130)
+                ),
+                label = "bar$index"
+            )
+            Box(
+                Modifier
+                    .width(3.dp)
+                    .fillMaxHeight(fraction)
+                    .background(color, RoundedCornerShape(2.dp))
             )
         }
     }
@@ -2010,9 +2518,184 @@ fun LoadingDialog() {
 // PlayerControlBar
 // ─────────────────────────────────────────────
 
+private val PlaybackMode.displayName: String
+    get() = when (this) {
+        PlaybackMode.SEQUENTIAL -> "顺序播放"
+        PlaybackMode.REPEAT_ONE -> "单曲循环"
+        PlaybackMode.SHUFFLE -> "随机播放"
+    }
+
+private val PlaybackMode.icon: ImageVector
+    get() = when (this) {
+        PlaybackMode.SEQUENTIAL -> MiuixIcons.All
+        PlaybackMode.REPEAT_ONE -> MiuixIcons.Refresh
+        PlaybackMode.SHUFFLE -> MiuixIcons.Sort
+    }
+
+@Composable
+private fun PlaylistDialog(
+    viewModel: QuantumViewModel,
+    onDismiss: () -> Unit
+) {
+    val queue = viewModel.playQueue.toList()
+    val current = PlaylistEntry(viewModel.currentPlayingTrack, viewModel.isPlayingExample)
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .fillMaxHeight(0.78f)
+                .widthIn(max = 560.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(MiuixTheme.colorScheme.surface)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 18.dp, end = 8.dp, top = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("播放列表", style = MiuixTheme.textStyles.title3, fontWeight = FontWeight.Bold)
+                    Text(
+                        "${queue.size} 首",
+                        style = MiuixTheme.textStyles.body2,
+                        color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.55f)
+                    )
+                }
+                IconButton(
+                    onClick = viewModel::clearPlaylist,
+                    enabled = queue.any { it != current }
+                ) {
+                    Icon(MiuixIcons.Delete, contentDescription = "清空待播歌曲")
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(MiuixIcons.Close, contentDescription = "关闭播放列表")
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(MiuixTheme.colorScheme.surfaceVariant)
+                    .padding(3.dp)
+            ) {
+                PlaybackMode.entries.forEach { mode ->
+                    val selected = viewModel.playbackMode == mode
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(
+                                if (selected) MiuixTheme.colorScheme.primaryContainer
+                                else Color.Transparent
+                            )
+                            .clickable { viewModel.changePlaybackMode(mode) },
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            mode.icon,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp),
+                            tint = if (selected) MiuixTheme.colorScheme.onPrimaryContainer
+                            else MiuixTheme.colorScheme.onSurface.copy(alpha = 0.65f)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            mode.displayName.removeSuffix("播放").removeSuffix("循环"),
+                            style = MiuixTheme.textStyles.body2,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            color = if (selected) MiuixTheme.colorScheme.onPrimaryContainer
+                            else MiuixTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MiuixTheme.colorScheme.outline.copy(alpha = 0.2f))
+
+            if (queue.isEmpty()) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        "歌单为空",
+                        color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+                    )
+                }
+            } else {
+                LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+                    itemsIndexed(
+                        queue,
+                        key = { _, entry -> "${entry.is_example}-${entry.name}" }
+                    ) { index, entry ->
+                        val isCurrent = entry == current
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    if (isCurrent) MiuixTheme.colorScheme.primary.copy(alpha = 0.08f)
+                                    else Color.Transparent
+                                )
+                                .clickable {
+                                    viewModel.playTrack(entry.name, entry.is_example)
+                                    onDismiss()
+                                }
+                                .padding(start = 18.dp, end = 8.dp, top = 9.dp, bottom = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = (index + 1).toString(),
+                                modifier = Modifier.width(30.dp),
+                                textAlign = TextAlign.Center,
+                                color = if (isCurrent) MiuixTheme.colorScheme.primary
+                                else MiuixTheme.colorScheme.onSurface.copy(alpha = 0.45f),
+                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    entry.name,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal
+                                )
+                                Text(
+                                    if (entry.is_example) "模板音乐" else "房间音乐",
+                                    style = MiuixTheme.textStyles.body2,
+                                    color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+                                )
+                            }
+                            if (isCurrent && viewModel.isPlaying) {
+                                EqualizerBars(
+                                    color = MiuixTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 10.dp),
+                                    maxHeight = 16.dp
+                                )
+                            }
+                            IconButton(
+                                onClick = { viewModel.removeFromPlaylist(entry) },
+                                enabled = !isCurrent
+                            ) {
+                                Icon(MiuixIcons.Close, contentDescription = "从歌单移除")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun PlayerControlBar(viewModel: QuantumViewModel) {
-    var currentPos by remember { mutableStateOf(0f) }
+    var showPlaylist by remember { mutableStateOf(false) }
+    if (showPlaylist) {
+        PlaylistDialog(viewModel, onDismiss = { showPlaylist = false })
+    }
+    var currentPos by remember { mutableFloatStateOf(0f) }
     var isDragging by remember { mutableStateOf(false) }
     // 同步 bug 修复:用户刚松开滑动条时,HTML5 audio 的 currentTime setter 是异步的——
     // 调完 audio.currentTime=X 后立即读 audio.currentTime 仍返回旧值,直到 'seeked' 事件
@@ -2020,11 +2703,12 @@ fun PlayerControlBar(viewModel: QuantumViewModel) {
     // 位置才追上目标。记录最近一次手动 seek 的时间戳,SeekGuard 期间（300ms）轮询跳过
     // currentPosition 读取,Slider 保持用户拖到的位置;超过 300ms 后下一轮再同步实际位置
     // (此时 audio 已经 seeked 到目标,currentTime 准确)。
-    var lastSeekMs by remember { mutableStateOf(0L) }
+    var lastSeekMs by remember { mutableLongStateOf(0L) }
     val player = viewModel.audioPlayer
     val duration = remember(player?.duration) {
         (player?.duration ?: 0).toFloat().coerceAtLeast(1f)
     }
+    val hasTrack = viewModel.currentPlayingTrack.isNotBlank()
 
     LaunchedEffect(viewModel.isPlaying, player) {
         // 同步 bug 修复：原版 1s 轮询导致 Web→Web/Mobile→Web 同步时滑动条视觉滞后 0-1s。
@@ -2049,142 +2733,278 @@ fun PlayerControlBar(viewModel: QuantumViewModel) {
         }
     }
 
-    val pulseScale by animateFloatAsState(
-        targetValue = if (viewModel.isPlaying) 1.05f else 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(800, easing = EaseInOutQuad),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pulseScale"
-    )
-
+    val barShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    val dark = isDarkColors
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
-            .background(MiuixTheme.colorScheme.surface)
-            .padding(horizontal = 20.dp)
-            .padding(top = 12.dp, bottom = 28.dp)
-    ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Slider(
-                value = currentPos,
-                onValueChange = {
-                    isDragging = true
-                    currentPos = it
-                },
-                onValueChangeFinished = {
-                    isDragging = false
-                    // 同步 bug 修复:同时设 lastSeekMs 让 200ms 轮询在 HTML5 audio 异步
-                    // seek 完成前不读取 currentPosition(避免 Slider 视觉反弹)。
-                    lastSeekMs = currentTimeMillis()
-                    viewModel.seekTo(currentPos.toInt())
-                },
-                valueRange = 0f..duration,
-                modifier = Modifier.height(32.dp)
+            // 亮色：柔和浮起阴影。暗色：阴影在深色背景上是一圈发黑的光晕，只会更脏——
+            // 改用顶部 1px 描边勾出播放条边界，视觉更干净。
+            .then(
+                if (dark) Modifier
+                else Modifier.shadow(elevation = 14.dp, shape = barShape, clip = false)
             )
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(formatTime(currentPos.toInt()), style = MiuixTheme.textStyles.body2)
-                Text(formatTime(duration.toInt()), style = MiuixTheme.textStyles.body2)
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-
+            .clip(barShape)
+            .background(barSurfaceColor)
+            .then(
+                if (dark) Modifier.border(
+                    width = 1.dp,
+                    color = MiuixTheme.colorScheme.outline.copy(alpha = 0.4f),
+                    shape = barShape
+                ) else Modifier
+            )
+            .padding(horizontal = 20.dp)
+            .padding(top = 16.dp, bottom = 28.dp)
+    ) {
+        // ── 顶部行：封面 + 曲目信息 + 控制键 ──────────────────────────────
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            PlayerArtwork(
+                coverUrl = viewModel.getCurrentCoverUrl(),
+                isPlaying = viewModel.isPlaying
+            )
+
+            Spacer(Modifier.width(14.dp))
+
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (viewModel.currentPlayingTrack.isNotBlank()) viewModel.currentPlayingTrack
-                    else "未选择曲目",
+                    text = if (hasTrack) viewModel.currentPlayingTrack else "未选择曲目",
                     style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.ExtraBold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    color = if (hasTrack) MiuixTheme.colorScheme.onSurface
+                    else MiuixTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = when {
+                        viewModel.needsUserGestureToStart -> "点击播放按钮开始"
+                        !hasTrack -> "从列表挑一首歌"
+                        viewModel.isPlaying -> "正在播放"
+                        else -> "已暂停"
+                    },
+                    style = MiuixTheme.textStyles.body2,
+                    color = if (viewModel.isPlaying || viewModel.needsUserGestureToStart)
+                        MiuixTheme.colorScheme.primary
+                    else MiuixTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Text(
-                    text = when {
-                        viewModel.audioPlayer?.needsUserGestureToStart == true -> "点击播放按钮开始"
-                        viewModel.isPlaying -> "正在播放"
-                        else -> "暂停中"
-                    },
-                    style = MiuixTheme.textStyles.body2,
-                    color = MiuixTheme.colorScheme.primary
-                )
             }
+
+            Spacer(Modifier.width(8.dp))
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                val currentList = viewModel.currentDisplayList()
-                val currentIndex = if (viewModel.currentPlayingTrack.isNotBlank()) {
-                    currentList.indexOf(viewModel.currentPlayingTrack)
-                } else -1
-
                 IconButton(
                     onClick = { viewModel.playPrevious() },
-                    enabled = currentIndex > 0
+                    enabled = viewModel.canPlayPrevious()
                 ) {
                     Icon(
                         imageVector = MiuixIcons.ChevronBackward,
                         contentDescription = "上一首",
-                        modifier = Modifier.size(30.dp)
+                        modifier = Modifier.size(28.dp),
+                        tint = if (viewModel.canPlayPrevious()) MiuixTheme.colorScheme.onSurface
+                        else MiuixTheme.colorScheme.onSurface.copy(alpha = 0.3f)
                     )
                 }
 
-                Box(
-                    modifier = Modifier
-                        .size(56.dp)
-                        .graphicsLayer {
-                            scaleX = pulseScale
-                            scaleY = pulseScale
+                PlayPauseButton(
+                    isPlaying = viewModel.isPlaying,
+                    needsGesture = viewModel.needsUserGestureToStart,
+                    enabled = hasTrack,
+                    onClick = {
+                        if (viewModel.currentPlayingTrack.isBlank()) return@PlayPauseButton
+                        // 同步 bug 修复：Web 端首次进入房间被 SSE 推送触发播放时,
+                        // 浏览器 autoplay policy 拦截 Audio.play()。此时 audioPlayer
+                        // 会把播放延后到 markUserGestureConsumed,UI 显示 "isPlaying=true"
+                        // 但实际没声。改用 requestRemotePlayback 路径：消费手势后
+                        // 主动 play(URL),让 canplay 监听器里的 .play() 真正响。
+                        if (viewModel.needsUserGestureToStart) {
+                            viewModel.requestRemotePlayback()
+                        } else {
+                            viewModel.togglePlayPause()
                         }
-                        .background(MiuixTheme.colorScheme.primary, CircleShape)
-                        .clickable {
-                            if (viewModel.currentPlayingTrack.isBlank()) return@clickable
-                            // 同步 bug 修复：Web 端首次进入房间被 SSE 推送触发播放时,
-                            // 浏览器 autoplay policy 拦截 Audio.play()。此时 audioPlayer
-                            // 会把播放延后到 markUserGestureConsumed,UI 显示 "isPlaying=true"
-                            // 但实际没声。改用 requestRemotePlayback 路径：消费手势后
-                            // 主动 play(URL),让 canplay 监听器里的 .play() 真正响。
-                            if (viewModel.audioPlayer?.needsUserGestureToStart == true) {
-                                viewModel.requestRemotePlayback()
-                            } else {
-                                viewModel.togglePlayPause()
-                            }
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = when {
-                            viewModel.isPlaying -> MiuixIcons.Pause
-                            viewModel.audioPlayer?.needsUserGestureToStart == true -> MiuixIcons.Play
-                            else -> MiuixIcons.Play
-                        },
-                        contentDescription = if (viewModel.audioPlayer?.needsUserGestureToStart == true)
-                            "点击开始播放(解锁浏览器自动播放限制)"
-                        else null,
-                        tint = MiuixTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(32.dp)
-                    )
-                }
+                    }
+                )
 
                 IconButton(
                     onClick = { viewModel.playNext() },
-                    enabled = currentIndex >= 0 && currentIndex < currentList.size - 1
+                    enabled = viewModel.canPlayNext()
                 ) {
                     Icon(
                         imageVector = MiuixIcons.ChevronForward,
                         contentDescription = "下一首",
-                        modifier = Modifier.size(30.dp)
+                        modifier = Modifier.size(28.dp),
+                        tint = if (viewModel.canPlayNext())
+                            MiuixTheme.colorScheme.onSurface
+                        else MiuixTheme.colorScheme.onSurface.copy(alpha = 0.3f)
                     )
                 }
             }
         }
+
+        Spacer(Modifier.height(10.dp))
+
+        // ── 进度条 + 时间 ─────────────────────────────────────────────────
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = viewModel::cyclePlaybackMode,
+                modifier = Modifier.size(38.dp)
+            ) {
+                Icon(
+                    viewModel.playbackMode.icon,
+                    contentDescription = viewModel.playbackMode.displayName,
+                    tint = if (viewModel.playbackMode == PlaybackMode.SEQUENTIAL)
+                        MiuixTheme.colorScheme.onSurface.copy(alpha = 0.65f)
+                    else MiuixTheme.colorScheme.primary
+                )
+            }
+            Column(Modifier.weight(1f)) {
+                Slider(
+                    value = currentPos.coerceIn(0f, duration),
+                    onValueChange = {
+                        isDragging = true
+                        currentPos = it
+                    },
+                    onValueChangeFinished = {
+                        isDragging = false
+                        lastSeekMs = currentTimeMillis()
+                        viewModel.seekTo(currentPos.toInt())
+                    },
+                    valueRange = 0f..duration,
+                    modifier = Modifier.height(28.dp)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        formatTime(currentPos.toInt()),
+                        style = MiuixTheme.textStyles.body2.copy(fontSize = 11.sp),
+                        color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                    )
+                    Text(
+                        formatTime(duration.toInt()),
+                        style = MiuixTheme.textStyles.body2.copy(fontSize = 11.sp),
+                        color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                    )
+                }
+            }
+            IconButton(
+                onClick = { showPlaylist = true },
+                modifier = Modifier.size(38.dp)
+            ) {
+                Icon(
+                    MiuixIcons.Playlist,
+                    contentDescription = "播放列表，共 ${viewModel.playQueue.size} 首"
+                )
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// PlayerArtwork — 播放条封面缩略图（带占位符）
+// ─────────────────────────────────────────────
+
+@Composable
+private fun PlayerArtwork(
+    coverUrl: String?,
+    isPlaying: Boolean,
+    modifier: Modifier = Modifier.size(52.dp)
+) {
+    val coverState = coverUrl?.let { CoverImageLoader.rememberCoverImage(it) }
+    val coverBitmap = coverState?.bitmap
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(MiuixTheme.colorScheme.surfaceVariant),
+        contentAlignment = Alignment.Center
+    ) {
+        if (coverBitmap != null) {
+            Image(
+                bitmap = coverBitmap,
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop
+            )
+        } else {
+            Icon(
+                imageVector = MiuixIcons.Music,
+                contentDescription = null,
+                tint = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.4f),
+                modifier = Modifier.size(24.dp)
+            )
+        }
+        // 播放中：封面上叠一层半透明遮罩 + 均衡器，强化"当前正在播放"的视觉焦点
+        if (isPlaying && coverBitmap != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.35f)),
+                contentAlignment = Alignment.Center
+            ) {
+                EqualizerBars(color = Color.White, maxHeight = 16.dp)
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────
+// PlayPauseButton — 主播放/暂停按钮
+//  - 按下时轻微缩小回弹（现代触感反馈），取代原先持续脉动的分心动画
+// ─────────────────────────────────────────────
+
+@Composable
+private fun PlayPauseButton(
+    isPlaying: Boolean,
+    needsGesture: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (isPressed) 0.88f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "playPauseScale"
+    )
+
+    Box(
+        modifier = Modifier
+            .size(56.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+                alpha = if (enabled) 1f else 0.4f
+            }
+            .background(MiuixTheme.colorScheme.primary, CircleShape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                enabled = enabled,
+                onClick = onClick
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = if (isPlaying && !needsGesture) MiuixIcons.Pause else MiuixIcons.Play,
+            contentDescription = if (needsGesture) "点击开始播放(解锁浏览器自动播放限制)"
+            else if (isPlaying) "暂停" else "播放",
+            tint = MiuixTheme.colorScheme.onPrimary,
+            modifier = Modifier.size(30.dp)
+        )
     }
 }

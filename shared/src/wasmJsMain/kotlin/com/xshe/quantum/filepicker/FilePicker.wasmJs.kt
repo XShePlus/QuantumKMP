@@ -4,6 +4,7 @@ package com.xshe.quantum.filepicker
 
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.js.toJsBoolean
 import kotlin.js.toJsString
 
@@ -51,6 +52,20 @@ actual fun createFilePicker(): FilePicker = WasmJsFilePicker
 object WasmJsFilePicker : FilePicker {
     override suspend fun pickFiles(): List<PickedFile> = suspendCancellableCoroutine { cont ->
         val input = createFileInput()
+        var completed = false
+
+        fun complete(files: List<PickedFile>) {
+            if (completed || !cont.isActive) return
+            completed = true
+            cont.resume(files)
+        }
+
+        fun fail(error: Throwable) {
+            if (completed || !cont.isActive) return
+            completed = true
+            cont.resumeWithException(error)
+        }
+
         setElementProperty(input, "type", "file".toJsString())
         setElementProperty(input, "multiple", true.toJsBoolean())
         setElementProperty(input, "accept", ".mp3,.flac,.aac,.wav,audio/*".toJsString())
@@ -59,13 +74,13 @@ object WasmJsFilePicker : FilePicker {
             try {
                 val files = ev?.let { eventTargetFiles(it) }
                 if (files == null) {
-                    cont.resume(emptyList())
+                    complete(emptyList())
                     return@addElementListener
                 }
 
                 val length = fileListLength(files)
                 if (length == 0) {
-                    cont.resume(emptyList())
+                    complete(emptyList())
                     return@addElementListener
                 }
 
@@ -89,22 +104,29 @@ object WasmJsFilePicker : FilePicker {
                             results[i] = name to bytes
                             remaining--
                             if (remaining == 0) {
-                                cont.resume(results.mapNotNull { it }.map { (n, b) -> PickedFile(n, b) })
+                                complete(results.mapNotNull { it }.map { (n, b) -> PickedFile(n, b) })
                             }
                         },
                         onReject = { _ ->
                             remaining--
                             if (remaining == 0) {
-                                cont.resume(results.mapNotNull { it }.map { (n, b) -> PickedFile(n, b) })
+                                complete(results.mapNotNull { it }.map { (n, b) -> PickedFile(n, b) })
                             }
                         }
                     )
                 }
-            } catch (_: Throwable) {
-                cont.resume(emptyList())
+            } catch (error: Throwable) {
+                fail(error)
             }
         }
 
-        clickElement(input)
+        // change 不会在用户取消选择时触发；不处理 cancel 会让 UI 永久停在 isPicking。
+        addElementListener(input, "cancel") { complete(emptyList()) }
+
+        try {
+            clickElement(input)
+        } catch (error: Throwable) {
+            fail(error)
+        }
     }
 }

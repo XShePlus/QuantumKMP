@@ -7,8 +7,10 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -96,26 +98,54 @@ class ExoPlayerWrapper(
      */
     var onCompletion: (() -> Unit)? = null
 
+    /** MediaPlayer 的 onPrepared 每次 prepareAsync 只触发一次。ExoPlayer 在 seek
+     * 后可能从 BUFFERING 再次进入 READY，必须过滤这些重复状态转换。 */
+    private var prepareCallbackPending: Boolean = false
+
+    /** 首播延迟诊断：记录 prepareAsync 调用时刻，STATE_BUFFERING/READY 时打印相对耗时，
+     *  定位 13s 究竟花在建连/首字节/缓冲/解码哪一段。 */
+    private var prepareStartMs: Long = 0L
+    private var sawBuffering: Boolean = false
+
     // ── 内部 listener 路由(必须在 exoPlayer 之前)──────────────────────
 
     private val internalListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
             when (playbackState) {
+                Player.STATE_BUFFERING -> {
+                    // 首播诊断：进入缓冲 = 已开始加载。与 prepareAsync 的间隔≈调度延迟。
+                    if (prepareStartMs > 0 && !sawBuffering) {
+                        sawBuffering = true
+                        Log.d(TAG, "load: BUFFERING @ +${System.currentTimeMillis() - prepareStartMs}ms")
+                    }
+                }
                 Player.STATE_READY -> {
                     // ExoPlayer 视 prepare 完成为 STATE_READY;调用方可能在
                     // setDataSource + prepare() 后立即 setOnPreparedListener,
                     // 监听器要确认 tag 仍指向当前实例(防止 stale 回调)。
-                    onPrepared?.invoke(tag)
+                    if (prepareCallbackPending) {
+                        prepareCallbackPending = false
+                        // 首播诊断：READY 相对 prepareAsync 的总耗时 = 建连+首字节+缓冲到
+                        // bufferForPlaybackMs 的总和。对比 BUFFERING 时间戳可拆分网络 vs 缓冲。
+                        if (prepareStartMs > 0) {
+                            Log.d(TAG, "load: READY @ +${System.currentTimeMillis() - prepareStartMs}ms")
+                        }
+                        onPrepared?.invoke(tag)
+                    }
                 }
                 Player.STATE_ENDED -> {
                     onCompletion?.invoke()
                 }
-                // STATE_IDLE / STATE_BUFFERING 不触发任何回调
+                // STATE_IDLE 不触发任何回调
                 // — 模拟 MediaPlayer 的"过渡态不主动通知"语义
             }
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            if (prepareStartMs > 0) {
+                Log.e(TAG, "load: ERROR @ +${System.currentTimeMillis() - prepareStartMs}ms code=${error.errorCodeName}")
+            }
+            prepareCallbackPending = false
             // errorCode 是 PlaybackException 的字段,模拟 MediaPlayer what/extra 风格
             val what = -error.errorCode  // 负数避免与 MediaPlayer 真实 what 码撞车
             val extra = 0
@@ -129,9 +159,31 @@ class ExoPlayerWrapper(
         val upstream = OkHttpDataSource.Factory(okHttpClient)
             .setUserAgent("QuantumKMP/1.0")
         val factory = DefaultDataSource.Factory(context, upstream)
-        val mediaSourceFactory = DefaultMediaSourceFactory(factory)
+
+        // 首播延迟修复：MP3 大多不带 Xing/VBRI seek 头，Mp3Extractor 默认在 prepare
+        // 阶段会多读数据来推断时长/建立 seek 表，拖慢首个可播帧就绪。开启 CBR seeking
+        // 后按恒定比特率估算，prepare 立即用文件头几帧即可就绪，seek 仍可用。
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+        val mediaSourceFactory = DefaultMediaSourceFactory(factory, extractorsFactory)
+
+        // 首播延迟修复（核心）：DefaultLoadControl 默认 bufferForPlaybackMs=2500，
+        // 即使数据已到，ExoPlayer 也要先缓冲满 2.5s 才进 STATE_READY→start，
+        // 与 Web 端 HTML5 audio(HAVE_FUTURE_DATA 几百 ms 即播) 差距明显，这是
+        // 「点 ▶ 到出声」超长延迟的主因。把开播/重缓冲后开播门槛降到 250ms/500ms，
+        // minBuffer 保持较低、maxBuffer 保留默认让稳态仍有充足预缓冲抗抖动。
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 15_000,
+                /* maxBufferMs = */ DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
+                /* bufferForPlaybackMs = */ 250,
+                /* bufferForPlaybackAfterRebufferMs = */ 500
+            )
+            .build()
+
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(mediaSourceFactory)
+            .setLoadControl(loadControl)
             .build()
             .also { it.addListener(internalListener) }  // internalListener 必须先初始化
     }
@@ -153,6 +205,9 @@ class ExoPlayerWrapper(
      * STATE_READY 通过 listener 回调,与 MediaPlayer 行为一致。
      */
     fun prepareAsync() {
+        prepareCallbackPending = true
+        prepareStartMs = System.currentTimeMillis()
+        sawBuffering = false
         exoPlayer.prepare()
     }
 
@@ -182,6 +237,7 @@ class ExoPlayerWrapper(
      * 切歌路径应该用 [reset] 而非 [stop]。
      */
     fun stop() {
+        prepareCallbackPending = false
         exoPlayer.stop()
     }
 
@@ -192,6 +248,7 @@ class ExoPlayerWrapper(
      * 但 listeners / audio attributes 保留)。
      */
     fun reset() {
+        prepareCallbackPending = false
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
     }
@@ -202,6 +259,7 @@ class ExoPlayerWrapper(
      */
     fun release() {
         try {
+            prepareCallbackPending = false
             exoPlayer.removeListener(internalListener)
             exoPlayer.release()
         } catch (e: Exception) {

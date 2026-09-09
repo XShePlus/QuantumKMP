@@ -122,6 +122,17 @@ class JvmAudioPlayer : AudioPlayer {
         }
     }
 
+    override fun resumePlayback() {
+        try {
+            val current = clip ?: return
+            isPausedState = false
+            playingState = true
+            current.start()
+        } catch (e: Exception) {
+            onError?.invoke(e.message ?: "Resume error")
+        }
+    }
+
     override fun stop() {
         try {
             clip?.let {

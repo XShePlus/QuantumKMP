@@ -20,7 +20,8 @@ options:
     - Standard run: `./gradlew :desktopApp:run`
 - Web app:
     - Wasm target (faster, modern browsers): `./gradlew :webApp:wasmJsBrowserDevelopmentRun`
-    - JS target (slower, supports older browsers): `./gradlew :webApp:jsBrowserDevelopmentRun`
+    - Production distribution: `./gradlew :webApp:wasmJsBrowserDistribution`
+      (output: `webApp/build/dist/wasmJs/productionExecutable`)
 
 ### Running tests
 
@@ -30,7 +31,6 @@ Use the run button in your IDE's editor gutter, or run tests using Gradle tasks:
 - Desktop tests: `./gradlew :shared:jvmTest`
 - Web tests:
     - Wasm target: `./gradlew :shared:wasmJsTest`
-    - JS target: `./gradlew :shared:jsTest`
 
 ---
 

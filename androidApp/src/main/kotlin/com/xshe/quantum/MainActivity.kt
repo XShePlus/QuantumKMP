@@ -15,11 +15,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.core.app.ActivityCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import com.xshe.quantum.filepicker.AndroidFilePicker
 import com.xshe.quantum.service.MusicService
+import com.xshe.quantum.voice.AndroidAudioPermission
 
 class MainActivity : ComponentActivity() {
     private var musicService: MusicService? = null
@@ -100,14 +101,28 @@ fun AppWithFilePicker() {
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris: List<Uri> ->
-        if (uris.isNotEmpty()) {
-            AndroidFilePicker.onFilesPicked(uris)
-        }
+        AndroidFilePicker.onFilesPicked(uris)
     }
 
-    LaunchedEffect(Unit) {
-        AndroidFilePicker.setCallback { _ ->
+    val audioPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        AndroidAudioPermission.onPermissionResult(granted)
+    }
+
+    // DisposableEffect 代替 LaunchedEffect(Unit)：onDispose 在 Composable 离开
+    // 组合时清除单例引用，防止 Activity 重建间隙内旧的（已注销的）launcher 被调用
+    // 而抛 IllegalStateException("Attempting to launch an unregistered launcher")。
+    DisposableEffect(Unit) {
+        AndroidFilePicker.setLauncher {
             filePickerLauncher.launch(arrayOf("audio/*"))
+        }
+        AndroidAudioPermission.setLauncher {
+            audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+        onDispose {
+            AndroidFilePicker.setLauncher(null)
+            AndroidAudioPermission.setLauncher(null)
         }
     }
 

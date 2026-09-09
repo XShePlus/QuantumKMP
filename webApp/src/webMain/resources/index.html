@@ -7,9 +7,13 @@
     <meta name="description" content="QuantumKMP — 跨平台在线听歌房间">
     <title>QuantumKMP</title>
     <link type="text/css" rel="stylesheet" href="styles.css">
-    <!-- 先拉入口脚本，避免等 DOM 解析到 body 底部才开始下载。字体不在 HTML/CSS 里预加载，
-         否则 4MB+ 的 TTF 会和 wasm/js 抢首屏带宽；Compose 启动后按需读取同一份资源。 -->
-    <link rel="preload" href="webApp.js" as="script">
+    <!-- 四个首屏资源并行下载；production 分发只保留 gzip sidecar。 -->
+    <link rel="preload" href="webApp.js.gz" as="fetch" crossorigin>
+    <link rel="preload" href="QuantumKMP-webApp.wasm.gz" as="fetch" crossorigin>
+    <link rel="preload" href="skiko.wasm.gz" as="fetch" crossorigin>
+    <link rel="preload"
+          href="composeResources/quantumkmp.webapp.generated.resources/font/NotoSansSC-Core.ttf.gz"
+          as="fetch" crossorigin>
 </head>
 <body>
 <div id="loading" aria-label="Loading">
@@ -24,6 +28,53 @@
     <p id="loading-text">QuantumKMP 加载中…</p>
 </div>
 <script>
+    // Compose/Skiko 请求的是原始 .wasm/.ttf。production 包只携带 gzip sidecar，
+    // 在浏览器中透明解压可避免依赖静态服务器的 Content-Encoding 配置。
+    (function() {
+        if (typeof DecompressionStream !== 'function' || typeof fetch !== 'function') return;
+
+        var nativeFetch = window.fetch.bind(window);
+        window.fetch = function(input, init) {
+            var originalUrl = typeof input === 'string' ? input : input.url;
+            var url;
+            try {
+                url = new URL(originalUrl, document.baseURI);
+            } catch (_) {
+                return nativeFetch(input, init);
+            }
+
+            if (url.origin !== location.origin || !/\.(wasm|ttf)$/.test(url.pathname)) {
+                return nativeFetch(input, init);
+            }
+
+            var compressedUrl = new URL(url.href);
+            compressedUrl.pathname += '.gz';
+            return nativeFetch(compressedUrl.href, init).then(function(response) {
+                if (!response.ok || !response.body) return nativeFetch(input, init);
+
+                // A server may itself attach Content-Encoding to .gz files. fetch() has already
+                // decoded such a response, so only apply DecompressionStream when it did not.
+                var body = response.body;
+                if (!response.headers.get('Content-Encoding')) {
+                    body = body.pipeThrough(new DecompressionStream('gzip'));
+                }
+
+                var headers = new Headers(response.headers);
+                headers.delete('Content-Encoding');
+                headers.delete('Content-Length');
+                headers.set(
+                    'Content-Type',
+                    url.pathname.endsWith('.wasm') ? 'application/wasm' : 'font/ttf'
+                );
+                return new Response(body, {
+                    status: response.status,
+                    statusText: response.statusText,
+                    headers: headers
+                });
+            });
+        };
+    })();
+
     // ComposeViewport 的 canvas 在 open shadow root 内；querySelector 不能跨 shadow boundary。
     // 该脚本必须在 webApp.js 前运行，否则快机型上可能错过 canvas 插入，loading 永远不收起。
     (function() {
@@ -31,12 +82,14 @@
         if (!loadingEl) return;
         var done = false;
         var obs = null;
+        var pollId = null;
 
         function hideLoading() {
             if (done) return;
             done = true;
             loadingEl.classList.add('hidden');
             if (obs) obs.disconnect();
+            if (pollId) clearInterval(pollId);
         }
 
         function findCanvasDeep(root) {
@@ -66,10 +119,49 @@
             obs.observe(document.body, { childList: true, subtree: true });
         }
 
+        // body 的 observer 看不到已挂载 shadow root 内部后续发生的 mutation。
+        pollId = setInterval(function() {
+            if (findCanvasDeep(document.body)) hideLoading();
+        }, 100);
+
         // 兜底：wasm 加载失败时也别永久挡住错误提示/页面。
         setTimeout(hideLoading, 30000);
     })();
 </script>
-<script type="application/javascript" src="webApp.js"></script>
+<script>
+    // Execute the compressed entry only after installing the fetch adapter above. Webpack's
+    // production publicPath is document-relative, so resources still resolve correctly here.
+    (function() {
+        var loadingText = document.getElementById('loading-text');
+
+        fetch('webApp.js.gz').then(function(response) {
+            if (!response.ok || !response.body) {
+                throw new Error('Unable to load webApp.js.gz: HTTP ' + response.status);
+            }
+
+            var body = response.body;
+            if (!response.headers.get('Content-Encoding')) {
+                body = body.pipeThrough(new DecompressionStream('gzip'));
+            }
+            return new Response(body).arrayBuffer();
+        }).then(function(bytes) {
+            var scriptUrl = URL.createObjectURL(new Blob(
+                [bytes],
+                { type: 'application/javascript' }
+            ));
+            var script = document.createElement('script');
+            script.src = scriptUrl;
+            script.onload = function() { URL.revokeObjectURL(scriptUrl); };
+            script.onerror = function() {
+                URL.revokeObjectURL(scriptUrl);
+                if (loadingText) loadingText.textContent = 'QuantumKMP 加载失败';
+            };
+            document.body.appendChild(script);
+        }).catch(function(error) {
+            console.error(error);
+            if (loadingText) loadingText.textContent = 'QuantumKMP 加载失败';
+        });
+    })();
+</script>
 </body>
 </html>
